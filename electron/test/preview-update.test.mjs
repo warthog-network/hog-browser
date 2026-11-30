@@ -207,10 +207,13 @@ test("windows preview updates use the NSIS setup, not the .deb", async () => {
     assets: [
       { name: debName, browser_download_url: base + debName },
       { name, browser_download_url: base + name },
+      { name: "SHA256SUMS", browser_download_url: `${base}SHA256SUMS` },
       { name: "SHA256SUMS-windows", browser_download_url: `${base}SHA256SUMS-windows` },
     ],
   };
-  assert.equal(up.pickUpdate([release], "0.1.40-preview.36", "linux").deb, debName);
+  const linux = up.pickUpdate([release], "0.1.40-preview.36", "linux");
+  assert.equal(linux.deb, debName);
+  assert.equal(linux.sumsUrl, `${base}SHA256SUMS`);
   const win = up.pickUpdate([release], "0.1.40-preview.36", "win32");
   assert.equal(win.version, version);
   assert.equal(win.deb, name);

@@ -44,9 +44,15 @@ function compareVersions(a, b) {
   return 0;
 }
 
-function sumsAsset(rel) {
+function sumsAsset(rel, assetName) {
   const assets = Array.isArray(rel && rel.assets) ? rel.assets : [];
-  return assets.find((a) => a && a.name === "SHA256SUMS") || assets.find((a) => a && a.name === "SHA256SUMS-windows") || null;
+  const sums = assets.find((a) => a && a.name === "SHA256SUMS") || null;
+  const windows = assets.find((a) => a && a.name === "SHA256SUMS-windows") || null;
+  // Published preview releases keep the .deb hash in SHA256SUMS and the
+  // setup hash in SHA256SUMS-windows. A Windows update must read the file
+  // that names the setup.
+  if (/\.exe$/i.test(String(assetName || ""))) return windows || sums;
+  return sums || windows;
 }
 
 /** Newest preview pre-release newer than current, or null.
@@ -64,7 +70,7 @@ function pickUpdate(releases, current, platform = "linux") {
       if (best && compareVersions(m[1], best.version) <= 0) continue;
       const page = String(rel.html_url || "");
       if (!page.startsWith("https://github.com/warthog-network/hog-browser/releases/")) continue;
-      const sums = sumsAsset(rel);
+      const sums = sumsAsset(rel, asset.name);
       best = {
         version: m[1],
         tag: rel.tag_name,
