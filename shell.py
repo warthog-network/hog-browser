@@ -22,7 +22,7 @@ import threading
 import time
 from pathlib import Path
 
-from guard import docker_host_env, docker_offline, valid_name, wallet_dir
+from guard import docker_host_env, docker_offline, unix_docker_host, valid_name, wallet_dir
 
 GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 PUBKEY_RE = re.compile(r"^ssh-ed25519 [A-Za-z0-9+/=]+ hog-browser$")
@@ -434,7 +434,7 @@ class ShellHost:
             env = os.environ.copy()
             env["HOG_SSH_CONTAINER"] = name
             if self.docker_sock:
-                env["HOG_DOCKER_HOST"] = f"unix://{self.docker_sock}"
+                env["HOG_DOCKER_HOST"] = unix_docker_host(self.docker_sock)
             else:
                 env.pop("HOG_DOCKER_HOST", None)
             import pty

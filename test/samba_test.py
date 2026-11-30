@@ -19,6 +19,8 @@ from guard import (
     samba_publishes,
     samba_run_args,
     samba_user_problem,
+    private_write_flags,
+    process_owner_ids,
     tailnet_ipv4,
 )
 
@@ -34,6 +36,24 @@ class SambaPolicyTest(unittest.TestCase):
         self.assertEqual(samba_password_problem("12345678"), "")
         for bad in (None, "", "short", "x" * 129, "line\nbreak", "nul\0x"):
             self.assertTrue(samba_password_problem(bad), repr(bad))
+
+    def test_secret_write_and_owner_without_unix_os_calls(self):
+        saved_flag = os.__dict__.pop("O_NOFOLLOW", None)
+        saved_getuid = os.__dict__.pop("getuid", None)
+        saved_getgid = os.__dict__.pop("getgid", None)
+        try:
+            flags = private_write_flags()
+            self.assertTrue(flags & os.O_WRONLY)
+            self.assertTrue(flags & os.O_CREAT)
+            self.assertTrue(flags & os.O_TRUNC)
+            self.assertEqual(process_owner_ids(), (1000, 1000))
+        finally:
+            if saved_flag is not None:
+                os.O_NOFOLLOW = saved_flag
+            if saved_getuid is not None:
+                os.getuid = saved_getuid
+            if saved_getgid is not None:
+                os.getgid = saved_getgid
 
     def test_tailnet_addresses_only(self):
         self.assertEqual(tailnet_ipv4("100.119.132.89"), "100.119.132.89")
@@ -176,6 +196,36 @@ class SambaGuardTest(unittest.TestCase):
         self.assertEqual(samba["dns"], "hog.tail314642.ts.net")
         self.assertEqual(self.pulled(), [])
         self.assertFalse(any(call[:1] == ["run"] for call in self.calls))
+
+    def test_save_works_when_python_has_no_nofollow(self):
+        saved_flag = os.__dict__.pop("O_NOFOLLOW", None)
+        try:
+            payload = self.guard.handle("samba-save", json.dumps({"user": "hog", "password": SECRET}))
+        finally:
+            if saved_flag is not None:
+                os.O_NOFOLLOW = saved_flag
+        self.assertTrue(payload["ok"], payload)
+        self.assertEqual((self.samba / "pass").read_text(encoding="utf-8"), SECRET)
+        self.assertNotIn(SECRET, json.dumps(payload))
+
+    def test_save_does_not_follow_a_temp_symlink(self):
+        self.samba.mkdir()
+        self.data.mkdir(parents=True, exist_ok=True)
+        stolen = self.data / "stolen"
+        stolen.write_text("keep", encoding="utf-8")
+        try:
+            (self.samba / ".pass.tmp").symlink_to(stolen)
+        except OSError:
+            self.skipTest("this account cannot create symlinks")
+        saved_flag = os.__dict__.pop("O_NOFOLLOW", None)
+        try:
+            payload = self.guard.handle("samba-save", json.dumps({"user": "hog", "password": SECRET}))
+        finally:
+            if saved_flag is not None:
+                os.O_NOFOLLOW = saved_flag
+        self.assertFalse(payload["ok"])
+        self.assertEqual(stolen.read_text(encoding="utf-8"), "keep")
+        self.assertNotIn(SECRET, json.dumps(payload))
 
     def test_save_stores_password_privately_and_never_echoes_it(self):
         payload = self.guard.handle("samba-save", json.dumps({"user": "hog", "password": SECRET}))

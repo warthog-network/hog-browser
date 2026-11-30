@@ -4365,6 +4365,15 @@ function paintJellyfinGpu(payload) {
   const list = $("jellyfin-gpu-checks");
   const hint = $("jellyfin-gpu-hint");
   if (!button || !status || !error || !list || !payload) return;
+  if (payload.jellyfinGpuInstallLive) {
+    const liveLog = $("jellyfin-gpu-install-log");
+    if (liveLog && typeof payload.jellyfinGpuInstallLog === "string") {
+      liveLog.hidden = !payload.jellyfinGpuInstallLog;
+      liveLog.textContent = payload.jellyfinGpuInstallLog;
+      if (payload.jellyfinGpuInstallLog) liveLog.scrollTop = liveLog.scrollHeight;
+    }
+    return;
+  }
   if (!Object.prototype.hasOwnProperty.call(payload, "jellyfinGpu")
       && !Object.prototype.hasOwnProperty.call(payload, "jellyfinGpuChecks")) {
     return;
@@ -4449,6 +4458,20 @@ function paintJellyfinGpu(payload) {
   const toolkit = checks.find((item) => item && item.id === "toolkit");
   const installRow = $("jellyfin-gpu-install-row");
   const installBtn = $("jellyfin-gpu-install");
+  const installHint = $("jellyfin-gpu-install-hint");
+  if (installBtn) {
+    if (payload.dockerPlatform === "windows") {
+      const distro = typeof payload.dockerEngineDistro === "string" && payload.dockerEngineDistro
+        ? payload.dockerEngineDistro
+        : "Ubuntu";
+      installBtn.dataset.platform = "windows";
+      installBtn.dataset.confirm = `Install the NVIDIA Container Toolkit in ${distro}? Hog runs apt inside that WSL distro and configures Docker Engine there. Salad's distro is not changed. Docker Desktop is not changed.`;
+      installBtn.dataset.status = `Installing the NVIDIA Container Toolkit in ${distro}. Docker Desktop and Salad are not changed.`;
+      if (installHint) installHint.textContent = `This installs the toolkit inside ${distro} and configures Docker Engine there. Hog does not change Salad and does not change Docker Desktop.`;
+    } else {
+      delete installBtn.dataset.platform;
+    }
+  }
   if (installRow && installBtn) {
     const showInstall = Boolean(payload.jellyfinGpuCanInstall) && Boolean(toolkit) && !toolkit.ok;
     installRow.hidden = !showInstall;
@@ -4490,6 +4513,7 @@ function setStatusPill(id, label, tone) {
 function applyWindowsDockerCopy(payload) {
   if (!payload || payload.dockerPlatform !== "windows") return;
   const rows = [
+    ["docker-wsl-install", "dockerWslInstallConfirm", "dockerWslInstallWaiting"],
     ["docker-engine-install", "dockerEngineInstallConfirm", "dockerEngineInstallWaiting"],
     ["docker-desktop-install", "dockerDesktopInstallConfirm", "dockerDesktopInstallWaiting"],
     ["docker-group-join", "dockerGroupInstallConfirm", "dockerGroupInstallWaiting"],
@@ -4533,24 +4557,26 @@ function paintDocker(payload) {
   const engineBtn = $("docker-engine-install");
   const desktopBtn = $("docker-desktop-install");
   const groupBtn = $("docker-group-join");
+  const wslBtn = $("docker-wsl-install");
   const row = $("docker-install-row");
   const hint = $("docker-install-hint");
   const log = $("docker-install-log");
   const showEngine = Boolean(payload.dockerEngineCanInstall) && !engine.ok && !engine.available;
   const showDesktop = Boolean(payload.dockerDesktopCanInstall) && !desktop.available && !desktop.ok;
   const showGroup = Boolean(payload.dockerGroupCanJoin);
+  const showWsl = Boolean(payload.dockerWslCanInstall);
   if (log && Object.prototype.hasOwnProperty.call(payload, "dockerInstallLog")) {
     const textLog = typeof payload.dockerInstallLog === "string" ? payload.dockerInstallLog : "";
     log.hidden = !textLog;
     log.textContent = textLog;
     if (textLog) log.scrollTop = log.scrollHeight;
     if (payload.dockerInstallLive) {
-      for (const installBtn of [engineBtn, desktopBtn, groupBtn]) {
+      for (const installBtn of [engineBtn, desktopBtn, groupBtn, wslBtn]) {
         if (installBtn && installBtn.dataset.busy === "1") installBtn.textContent = "Installing…";
       }
     }
     if (payload.ok === true || payload.ok === false) {
-      for (const installBtn of [engineBtn, desktopBtn, groupBtn]) {
+      for (const installBtn of [engineBtn, desktopBtn, groupBtn, wslBtn]) {
         if (installBtn && installBtn.dataset.busy === "1") delete installBtn.dataset.busy;
       }
     }
@@ -4558,6 +4584,7 @@ function paintDocker(payload) {
   const engineBusy = Boolean(engineBtn && engineBtn.dataset.busy === "1");
   const desktopBusy = Boolean(desktopBtn && desktopBtn.dataset.busy === "1");
   const groupBusy = Boolean(groupBtn && groupBtn.dataset.busy === "1");
+  const wslBusy = Boolean(wslBtn && wslBtn.dataset.busy === "1");
   if (engineBtn && !engineBusy) {
     engineBtn.hidden = !showEngine;
     engineBtn.disabled = !showEngine;
@@ -4573,7 +4600,12 @@ function paintDocker(payload) {
     groupBtn.disabled = !showGroup;
     groupBtn.textContent = "Add me to the docker group";
   }
-  if (row) row.hidden = !(showEngine || showDesktop || showGroup || engineBusy || desktopBusy || groupBusy);
+  if (wslBtn && !wslBusy) {
+    wslBtn.hidden = !showWsl;
+    wslBtn.disabled = !showWsl;
+    wslBtn.textContent = "Install WSL";
+  }
+  if (row) row.hidden = !(showEngine || showDesktop || showGroup || showWsl || engineBusy || desktopBusy || groupBusy || wslBusy);
   if (hint) {
     const notes = [];
     const windows = payload.dockerPlatform === "windows";
@@ -4591,6 +4623,11 @@ function paintDocker(payload) {
       notes.push(windows && payload.dockerGroupInstallHint
         ? payload.dockerGroupInstallHint
         : "Add me to the docker group steps aside for Ubuntu's password dialog. Log out and back in after it finishes.");
+    }
+    if (showWsl || wslBusy) {
+      notes.push(windows && payload.dockerWslInstallHint
+        ? payload.dockerWslInstallHint
+        : "Install WSL enables the Windows subsystem. Hog does not shut WSL down or restart the PC.");
     }
     hint.hidden = !notes.length;
     if (notes.length) hint.textContent = notes.join(" ");
@@ -5132,8 +5169,9 @@ function renderContainers(payload) {
     paintDefaultBrowser(payload);
     return;
   }
-  if (payload.dockerInstallLive) {
-    paintDocker(payload);
+  if (payload.dockerInstallLive || payload.jellyfinGpuInstallLive) {
+    if (payload.dockerInstallLive) paintDocker(payload);
+    if (payload.jellyfinGpuInstallLive) paintJellyfinGpu(payload);
     return;
   }
   paintDocker(payload);
@@ -8506,9 +8544,10 @@ function bind() {
   $("jellyfin-gpu-install").addEventListener("click", () => {
     const button = $("jellyfin-gpu-install");
     if (!button || button.dataset.busy === "1") return;
+    if (button.dataset.platform === "windows" && !window.confirm(button.dataset.confirm || "Install the NVIDIA Container Toolkit in Ubuntu?")) return;
     button.dataset.busy = "1";
     button.disabled = true;
-    button.textContent = "Waiting for approval…";
+    button.textContent = button.dataset.platform === "windows" ? "Installing…" : "Waiting for approval…";
     const status = $("jellyfin-gpu-status");
     const error = $("jellyfin-gpu-error");
     const log = $("jellyfin-gpu-install-log");
@@ -8518,7 +8557,9 @@ function bind() {
       log.textContent = "";
     }
     if (status) {
-      status.textContent = "Ubuntu will ask for your password. Hog is installing the NVIDIA Container Toolkit and configuring Docker Engine. Docker Desktop is not changed.";
+      status.textContent = button.dataset.platform === "windows"
+        ? (button.dataset.status || "Installing the NVIDIA Container Toolkit in Ubuntu. Docker Desktop and Salad are not changed.")
+        : "Ubuntu will ask for your password. Hog is installing the NVIDIA Container Toolkit and configuring Docker Engine. Docker Desktop is not changed.";
     }
     desktopCommand("containers:jellyfin-gpu-install");
   });
@@ -8743,6 +8784,12 @@ function bind() {
       desktopCommand(action);
     });
   };
+  bindDockerInstall(
+    "docker-wsl-install",
+    "containers:docker-wsl-install",
+    "Install WSL on Windows? Hog enables the Windows Subsystem for Linux without adding a distro. Hog does not shut WSL down and does not restart the PC.",
+    "Installing the Windows WSL platform. Hog will not shut WSL down or restart the PC.",
+  );
   bindDockerInstall(
     "docker-engine-install",
     "containers:docker-engine-install",

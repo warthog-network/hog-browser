@@ -94,6 +94,7 @@ DOCKER_DESKTOP_HELPER = PREVIEW_LIBEXEC / DOCKER_DESKTOP_HELPER_NAME
 DOCKER_ENGINE_INSTALL_TIMEOUT = 900
 DOCKER_DESKTOP_INSTALL_TIMEOUT = 1200
 DOCKER_GROUP_TIMEOUT = 60
+WSL_INSTALL_TIMEOUT = 1200
 SESSION_ENV_KEYS = (
     "DISPLAY",
     "WAYLAND_DISPLAY",
@@ -129,9 +130,45 @@ NETWORK_DRIVERS = frozenset({"bridge", "macvlan", "ipvlan"})
 IFACE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9._-]{0,15}$")
 
 
+def unix_docker_host(sock):
+    """Docker host URL for a Unix socket. Windows Path() would inject backslashes."""
+    text = str(sock or "").replace("\\", "/")
+    if not text.startswith("/"):
+        text = "/" + text.lstrip("/")
+    while "//" in text:
+        text = text.replace("//", "/")
+    return f"unix://{text}"
+
+
+def is_engine_docker_sock(sock):
+    return unix_docker_host(sock) == "unix:///var/run/docker.sock"
+
+
+def windows_wsl_child_env(base=None):
+    """Environment for wsl.exe. A Windows DOCKER_HOST must not enter the distro."""
+    env = os.environ.copy() if base is None else dict(base)
+    blocked = {"DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_MACHINE_NAME"}
+    for key in blocked:
+        env.pop(key, None)
+    raw = env.get("WSLENV") or ""
+    if raw:
+        kept = []
+        for part in raw.split(":"):
+            name = part.split("/", 1)[0]
+            if name.upper() in blocked:
+                continue
+            if part:
+                kept.append(part)
+        if kept:
+            env["WSLENV"] = ":".join(kept)
+        else:
+            env.pop("WSLENV", None)
+    return env
+
+
 def docker_host_env(sock):
     env = os.environ.copy()
-    env["DOCKER_HOST"] = f"unix://{sock}"
+    env["DOCKER_HOST"] = unix_docker_host(sock)
     env.pop("DOCKER_CONTEXT", None)
     env.pop("DOCKER_MACHINE_NAME", None)
     return env
@@ -355,6 +392,18 @@ def nvidia_toolkit_install_commands(configure_only=False):
     ]
 
 
+def windows_nvidia_toolkit_script(configure_only=False):
+    """NVIDIA Container Toolkit install, as root inside the engine's WSL distro.
+
+    sudo is removed because Hog runs this with wsl -u root. It never names
+    Salad and never shuts WSL down.
+    """
+    lines = ["set -eu"]
+    for command in nvidia_toolkit_install_commands(configure_only=configure_only):
+        lines.append(command.replace("sudo ", ""))
+    return "\n".join(lines) + "\n"
+
+
 def docker_group_commands():
     return ['sudo usermod -aG docker "$USER"']
 
@@ -479,6 +528,24 @@ def windows_desktop_install_args():
     return ["install", "--user", "--accept-license", "--backend=wsl-2", "--no-windows-containers"]
 
 
+def windows_usermod_docker_argv(distro, user):
+    # `wsl -e usermod` searches a short PATH and fails with
+    # execvpe(usermod): No such file or directory. The program is in /usr/sbin.
+    return ["wsl.exe", "-d", distro, "-u", "root", "-e", "/usr/sbin/usermod", "-aG", "docker", user]
+
+
+def windows_wsl_install_argv():
+    # Enable the Windows feature only. No new distro, no wsl --shutdown, no reboot.
+    return ["wsl.exe", "--install", "--no-distribution"]
+
+
+def windows_wsl_platform_ready(stdout, stderr, returncode):
+    blob = f"{stdout or ''}\n{stderr or ''}".lower()
+    if "not installed" in blob or "wsl_e_wsl_optional_component" in blob:
+        return False
+    return returncode == 0
+
+
 def windows_desktop_exe_candidates():
     roots = []
     for key in ("ProgramW6432", "ProgramFiles"):
@@ -502,6 +569,10 @@ def windows_desktop_exe_candidates():
         path = Path(local) / "Docker" / "Docker Desktop.exe"
         if str(path).lower() not in seen:
             out.append(path)
+        # Docker's per-user installer lands here, not under Programs\Docker\Docker.
+        packaged = Path(local) / "Programs" / "DockerDesktop" / "Docker Desktop.exe"
+        if str(packaged).lower() not in seen:
+            out.append(packaged)
     return out
 
 
@@ -577,6 +648,15 @@ def windows_docker_copy(distro):
         ),
         "dockerGroupInstallHint": (
             f"Add me to the docker group runs inside {engine_target}. Open a new terminal there after it finishes."
+        ),
+        "dockerWslInstallConfirm": (
+            "Install WSL on Windows? Hog enables the Windows Subsystem for Linux without adding a distro. "
+            "Hog does not shut WSL down and does not restart the PC. Salad's distro is not changed."
+        ),
+        "dockerWslInstallWaiting": "Installing the Windows WSL platform. Hog will not shut WSL down or restart the PC.",
+        "dockerWslInstallHint": (
+            "Install WSL enables the Windows subsystem Docker Desktop and Docker Engine need. "
+            "Hog does not shut down running distros and does not restart the PC."
         ),
     }
 
@@ -1645,6 +1725,17 @@ def _memory_limit(value, default="2g"):
     return default
 
 
+def with_restart_unless_stopped(args, image):
+    """Keep a container across Docker restarts. An explicit stop still stays stopped."""
+    argv = list(args)
+    if any(str(item).startswith("--restart=") for item in argv):
+        return argv
+    if image not in argv:
+        return argv
+    argv.insert(argv.index(image), "--restart=unless-stopped")
+    return argv
+
+
 def compose_run(name, image, ports=(), vpn=False, command=("sleep", "infinity"), env=(), sysctls=(), mounts=(), network="", gpus=False, memory="2g"):
     args = ["run", "-d", "--name", name, "--cap-drop=ALL"]
     args.extend(f"--cap-add={cap}" for cap in SSH_CAPS)
@@ -2452,6 +2543,31 @@ def samba_publishes(ip):
     return ((address, "445", "445", "tcp"), ("127.0.0.1", "445", "445", "tcp"))
 
 
+def private_write_flags():
+    """Flags for a secret file. Windows Python has no os.O_NOFOLLOW."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    if nofollow:
+        flags |= nofollow
+    binary = getattr(os, "O_BINARY", 0)
+    if binary:
+        flags |= binary
+    return flags
+
+
+def process_owner_ids():
+    """Uid and gid for files Samba creates. Windows has neither call.
+
+    1000 is the default user inside the Ubuntu WSL distro that runs Docker
+    Engine, and it is dockurr/samba's own default.
+    """
+    getuid = getattr(os, "getuid", None)
+    getgid = getattr(os, "getgid", None)
+    if getuid is not None and getgid is not None:
+        return int(getuid()), int(getgid())
+    return 1000, 1000
+
+
 def samba_run_args(user, ip, shares, folder, uid, gid, image=SAMBA_IMAGE):
     """docker run for hog-samba. The password stays in a mounted file."""
     if samba_user_problem(user):
@@ -2545,11 +2661,15 @@ class Guard:
 
     def _run_argv_stream_windows(self, args, timeout=8, on_text=None):
         """Same contract as run_argv_stream. select() cannot wait on a Windows pipe."""
+        popen_env = None
+        if args and Path(str(args[0])).name.lower() == "wsl.exe":
+            popen_env = windows_wsl_child_env()
         proc = subprocess.Popen(
             list(args),
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             bufsize=0,
+            env=popen_env,
         )
         collected = bytearray()
         lock = threading.Lock()
@@ -2704,16 +2824,48 @@ class Guard:
         emit(force=True)
         return subprocess.CompletedProcess(list(args), 1 if code is None else code, snapshot(), "")
 
-    def run_on(self, args, timeout=8, sock=None):
-        argv = [self.docker, *args]
+    def _wsl_docker_args(self, args):
+        converted = []
+        for part in args:
+            text = str(part)
+            if re.match(r"^[A-Za-z]:[\\/]", text):
+                converted.append(windows_to_wsl_path(text))
+            else:
+                converted.append(text)
+        return converted
+
+    def _docker_cli(self, args, sock=None):
+        """argv, env for the docker CLI. Engine on Windows runs inside the WSL distro."""
+        if self._is_windows() and is_engine_docker_sock(sock):
+            self.ensure_wsl_engine_session()
+            distro = self.windows_engine_distro_name()
+            if not wsl_distro_allowed(distro):
+                raise RuntimeError(
+                    "Hog talks to Docker Engine inside an Ubuntu or Debian WSL distro. "
+                    "None is available, and Hog will not use Salad's distro."
+                )
+            argv = ["wsl.exe", "-d", distro, "-e", "docker", *self._wsl_docker_args(args)]
+            if "--shutdown" in argv[:4]:
+                raise RuntimeError("Hog will not shut down WSL.")
+            return argv, windows_wsl_child_env()
+        argv = [self.docker, *[str(part) for part in args]]
         if sock:
-            try:
-                return self.run_argv(argv, timeout=timeout, env=docker_host_env(sock))
-            except FileNotFoundError as exc:
-                raise RuntimeError("Docker is not installed.") from exc
-            except subprocess.TimeoutExpired as exc:
-                raise RuntimeError("Docker took too long.") from exc
-        return self.run(args, timeout=timeout)
+            return argv, docker_host_env(sock)
+        return argv, None
+
+    def run_on(self, args, timeout=8, sock=None):
+        try:
+            argv, env = self._docker_cli(args, sock)
+        except RuntimeError:
+            raise
+        if argv and Path(str(argv[0])).name.lower() == "wsl.exe":
+            return self.run_wsl(argv, timeout=timeout)
+        try:
+            return self.run_argv(argv, timeout=timeout, env=env)
+        except FileNotFoundError as exc:
+            raise RuntimeError("Docker is not installed.") from exc
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError("Docker took too long.") from exc
 
     def gpu_state_path(self):
         return self.data / "jellyfin-gpu.json"
@@ -2827,15 +2979,27 @@ class Guard:
             raise RuntimeError("Hog will not run that command.")
         if "--shutdown" in argv:
             raise RuntimeError("Hog will not shut down WSL.")
+        # Flags after -e belong to the program inside the distro, not to wsl.exe.
+        prefix = argv
+        for marker in ("-e", "--exec", "--"):
+            if marker in argv:
+                prefix = argv[:argv.index(marker)]
+                break
         for flag in ("-d", "-t", "--distribution", "--terminate"):
-            if flag not in argv:
+            if flag not in prefix:
                 continue
-            index = argv.index(flag)
-            distro = argv[index + 1] if index + 1 < len(argv) else ""
+            index = prefix.index(flag)
+            distro = prefix[index + 1] if index + 1 < len(prefix) else ""
             if not wsl_distro_allowed(distro):
                 raise RuntimeError("Hog will not use that WSL distro.")
         try:
-            result = subprocess.run(argv, capture_output=True, timeout=timeout, check=False)
+            result = subprocess.run(
+                argv,
+                capture_output=True,
+                timeout=timeout,
+                check=False,
+                env=windows_wsl_child_env(),
+            )
         except FileNotFoundError as exc:
             raise RuntimeError("WSL is not installed.") from exc
         except subprocess.TimeoutExpired as exc:
@@ -2853,6 +3017,13 @@ class Guard:
         except (RuntimeError, OSError):
             return "", []
         return parse_wsl_verbose(result.stdout or "")
+
+    def _windows_wsl_ready(self):
+        try:
+            result = self.run_wsl(["wsl.exe", "--status"], timeout=15)
+        except (RuntimeError, OSError):
+            return False
+        return windows_wsl_platform_ready(result.stdout, result.stderr, result.returncode)
 
     def windows_engine_distro_name(self):
         _default, names = self.windows_wsl_list()
@@ -2888,7 +3059,65 @@ class Guard:
             return None
         return payload if isinstance(payload, dict) else None
 
+    def _windows_process_alive(self, pid):
+        if os.name != "nt":
+            return False
+        try:
+            number = int(pid)
+        except (TypeError, ValueError):
+            return False
+        if number <= 0:
+            return False
+        import ctypes
+        kernel = ctypes.windll.kernel32
+        handle = kernel.OpenProcess(0x1000, False, number)
+        if not handle:
+            return False
+        kernel.CloseHandle(handle)
+        return True
+
+    def ensure_wsl_engine_session(self):
+        """Keep the engine distro from being shut down when a short wsl.exe command exits.
+
+        Windows stops Ubuntu, and Docker with it, once the last wsl.exe client
+        leaves. Tailscale then gets SIGTERM. This holds one session open. It
+        never targets Salad and never shuts WSL down.
+        """
+        if not self._is_windows():
+            return ""
+        try:
+            distro = self.windows_engine_distro_name()
+        except Exception:
+            return ""
+        if not wsl_distro_allowed(distro):
+            return ""
+        pid_path = self.data / f"wsl-session-{distro}.pid"
+        try:
+            current = int(pid_path.read_text(encoding="utf-8").strip())
+        except (OSError, ValueError):
+            current = 0
+        if self._windows_process_alive(current):
+            return distro
+        argv = ["wsl.exe", "-d", distro, "-e", "/usr/bin/sleep", "infinity"]
+        if "--shutdown" in argv:
+            raise RuntimeError("Hog will not shut down WSL.")
+        proc = subprocess.Popen(
+            argv,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+            creationflags=0x00000008 | 0x00000200,
+        )
+        self.data.mkdir(parents=True, exist_ok=True)
+        pid_path.write_text(str(proc.pid), encoding="utf-8")
+        return distro
+
     def _windows_engine_probe(self):
+        try:
+            self.ensure_wsl_engine_session()
+        except Exception:
+            pass
         status = {
             "ok": False,
             "installed": False,
@@ -3119,14 +3348,21 @@ class Guard:
         payload["dockerInstallLog"] = (log or "")[-8000:]
         return payload
 
-    def _windows_install_stream(self, argv, timeout, success_notice, progress=None):
-        live = {"docker": False, "dockerInstallLive": True}
+    def _windows_install_stream(self, argv, timeout, success_notice, progress=None, log_key="dockerInstallLog"):
+        # Toolkit progress uses its own log so the Docker card does not show "Installing".
+        own_log = log_key != "dockerInstallLog"
+        live = {"docker": False}
+        if own_log:
+            live["jellyfinGpuInstallLive"] = True
+        else:
+            live["dockerInstallLive"] = True
         try:
             live["docker"] = bool(self.docker_running())
         except Exception:
             live["docker"] = False
         try:
-            live.update(self.docker_install_fields())
+            if not own_log:
+                live.update(self.docker_install_fields())
         except Exception:
             pass
 
@@ -3137,23 +3373,41 @@ class Guard:
             payload.pop("ok", None)
             payload.pop("error", None)
             payload.pop("notice", None)
-            payload["dockerInstallLog"] = (text or "")[-8000:]
-            payload["dockerInstallLive"] = True
+            clipped = (text or "")[-8000:]
+            if own_log:
+                payload.pop("dockerInstallLog", None)
+                payload.pop("dockerInstallLive", None)
+                payload[log_key] = clipped
+                payload["jellyfinGpuInstallLive"] = True
+            else:
+                payload["dockerInstallLog"] = clipped
+                payload["dockerInstallLive"] = True
             try:
                 progress(payload)
             except Exception:
                 return
 
+        def fail(message, output=""):
+            payload = self._windows_install_error(message, output)
+            if own_log:
+                payload[log_key] = payload.get("dockerInstallLog") or ""
+                payload.pop("dockerInstallLog", None)
+            return payload
+
         try:
             result = self.run_argv_stream(list(argv), timeout=timeout, on_text=emit_log)
         except FileNotFoundError:
-            return self._windows_install_error("The installer could not be started.")
+            return fail("The installer could not be started.")
         except subprocess.TimeoutExpired as exc:
             output = f"{getattr(exc, 'stdout', '') or ''}{getattr(exc, 'stderr', '') or ''}".strip()
-            return self._windows_install_error("The install took too long. Try again.", output)
+            return fail("The install took too long. Try again.", output)
         log = f"{result.stdout or ''}{result.stderr or ''}".strip()
         payload = self.engine_status()
-        payload["dockerInstallLog"] = log[-8000:]
+        clipped = log[-8000:]
+        if own_log:
+            payload[log_key] = clipped
+        else:
+            payload["dockerInstallLog"] = clipped
         if result.returncode in {0, 3010}:
             payload["ok"] = True
             payload["error"] = ""
@@ -3219,10 +3473,7 @@ class Guard:
         user = self._wsl_default_user(distro)
         if user:
             try:
-                self.run_wsl(
-                    ["wsl.exe", "-d", distro, "-u", "root", "-e", "usermod", "-aG", "docker", user],
-                    timeout=30,
-                )
+                self.run_wsl(windows_usermod_docker_argv(distro, user), timeout=30)
             except RuntimeError:
                 payload["notice"] = (
                     f"{payload.get('notice', '')} Hog could not add {user} to the docker group. "
@@ -3321,7 +3572,7 @@ class Guard:
             payload["dockerInstallLog"] = ""
             return payload
         return self._windows_install_stream(
-            ["wsl.exe", "-d", distro, "-u", "root", "-e", "usermod", "-aG", "docker", user],
+            windows_usermod_docker_argv(distro, user),
             DOCKER_GROUP_TIMEOUT,
             (
                 f"This account is in the docker group in the {distro} WSL distro. "
@@ -3351,6 +3602,11 @@ class Guard:
         fields["dockerEngineCanInstall"] = bool(wsl_distro_allowed(distro)) and not engine_installed
         fields["dockerDesktopCanInstall"] = not desktop_installed
         fields["dockerGroupCanJoin"] = bool(wsl_distro_allowed(distro)) and needs_group
+        try:
+            wsl_ready = self._windows_wsl_ready() or bool(self.windows_wsl_list()[1])
+        except Exception:
+            wsl_ready = False
+        fields["dockerWslCanInstall"] = not wsl_ready
         return fields
 
     def desktop_status(self):
@@ -3516,7 +3772,42 @@ class Guard:
         except OSError:
             return False
 
+    def _windows_nvidia_smi(self):
+        candidates = []
+        found = shutil.which("nvidia-smi")
+        if found:
+            candidates.append(found)
+        system_root = os.environ.get("SystemRoot") or r"C:\Windows"
+        candidates.append(str(Path(system_root) / "System32" / "nvidia-smi.exe"))
+        for key in ("ProgramW6432", "ProgramFiles"):
+            root = os.environ.get(key)
+            if root:
+                candidates.append(str(Path(root) / "NVIDIA Corporation" / "NVSMI" / "nvidia-smi.exe"))
+        seen = set()
+        for path in candidates:
+            key = str(path or "").lower()
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            try:
+                if not Path(path).is_file():
+                    continue
+                result = subprocess.run(
+                    [path],
+                    capture_output=True,
+                    text=True,
+                    timeout=8,
+                    check=False,
+                )
+            except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+                continue
+            if result.returncode == 0:
+                return True, parse_nvidia_gpu_name(result.stdout or "")
+        return False, ""
+
     def _nvidia_smi(self):
+        if self._is_windows():
+            return self._windows_nvidia_smi()
         try:
             result = subprocess.run(
                 ["nvidia-smi"],
@@ -3531,7 +3822,25 @@ class Guard:
             return False, ""
         return True, parse_nvidia_gpu_name(result.stdout or "")
 
+    def _wsl_nvidia_ctk_installed(self, distro):
+        if not wsl_distro_allowed(distro):
+            return False
+        try:
+            result = self.run_wsl(
+                ["wsl.exe", "-d", distro, "-e", "/bin/sh", "-c", "command -v nvidia-ctk"],
+                timeout=15,
+            )
+        except (RuntimeError, OSError):
+            return False
+        return result.returncode == 0 and "nvidia-ctk" in (result.stdout or "")
+
     def _nvidia_ctk_installed(self):
+        if self._is_windows():
+            try:
+                distro = self.windows_engine_distro_name()
+            except Exception:
+                return False
+            return self._wsl_nvidia_ctk_installed(distro)
         return bool(shutil.which("nvidia-ctk"))
 
     def _native_engine_status(self):
@@ -3585,6 +3894,8 @@ class Guard:
             nvidia_detail = f"NVIDIA GPU and driver are ready ({gpu_name})"
         elif nvidia_ok:
             nvidia_detail = "NVIDIA GPU and driver are ready (nvidia-smi works)"
+        elif self._is_windows():
+            nvidia_detail = "Install the NVIDIA driver on Windows. Hog does not install that driver inside WSL."
         else:
             nvidia_detail = "Install an NVIDIA driver, then reboot if the installer asks you to."
         if engine.get("ok"):
@@ -3637,9 +3948,22 @@ class Guard:
         if toolkit_installed and toolkit_configured:
             toolkit_detail = "NVIDIA Container Toolkit is installed and configured for Docker Engine."
             toolkit_commands = []
+        elif toolkit_installed and self._is_windows():
+            distro = engine.get("distro") or "the WSL distro"
+            toolkit_detail = (
+                f"NVIDIA Container Toolkit is installed in {distro}, but Docker Engine does not have the NVIDIA runtime yet."
+            )
+            toolkit_commands = []
         elif toolkit_installed:
             toolkit_detail = "NVIDIA Container Toolkit is installed, but Docker Engine does not have the NVIDIA runtime yet."
             toolkit_commands = nvidia_toolkit_install_commands(configure_only=True)
+        elif self._is_windows():
+            distro = engine.get("distro") or "Ubuntu"
+            toolkit_detail = (
+                f"Install the NVIDIA Container Toolkit in {distro}. "
+                "Hog configures Docker Engine there. Salad's distro is not changed."
+            )
+            toolkit_commands = []
         else:
             toolkit_detail = "Install the NVIDIA Container Toolkit and configure the Docker Engine runtime. Restarting docker-ce does not stop Docker Desktop containers."
             toolkit_commands = nvidia_toolkit_install_commands()
@@ -3649,7 +3973,7 @@ class Guard:
                 "label": "NVIDIA GPU and driver",
                 "ok": bool(nvidia_ok),
                 "detail": nvidia_detail,
-                "commands": [] if nvidia_ok else nvidia_driver_install_commands(),
+                "commands": [] if nvidia_ok or self._is_windows() else nvidia_driver_install_commands(),
             },
             {
                 "id": "engine",
@@ -3669,7 +3993,15 @@ class Guard:
 
     def jellyfin_gpu_fields(self):
         checks = self.gpu_readiness()
-        can_install, _reason = self.toolkit_helper_status()
+        if self._is_windows():
+            toolkit = next((item for item in checks if item.get("id") == "toolkit"), {})
+            try:
+                distro = self.windows_engine_distro_name()
+            except Exception:
+                distro = ""
+            can_install = bool(wsl_distro_allowed(distro) and not toolkit.get("ok"))
+        else:
+            can_install, _reason = self.toolkit_helper_status()
         return {
             "jellyfinGpu": self.gpu_enabled(),
             "jellyfinGpuReady": all(item.get("ok") for item in checks),
@@ -3733,7 +4065,49 @@ class Guard:
             "dockerGroupCanJoin": bool(group_can) and needs_group,
         }
 
-    def install_nvidia_toolkit(self):
+    def _install_nvidia_toolkit_windows(self, progress=None):
+        distro = self.windows_engine_distro_name()
+        if not wsl_distro_allowed(distro):
+            payload = self._windows_install_error(
+                "Hog installs the NVIDIA Container Toolkit inside an Ubuntu or Debian WSL distro. "
+                "None is available, and Hog will not install into Salad's distro."
+            )
+            payload["jellyfinGpuInstallLog"] = ""
+            return payload
+        checks = {item.get("id"): item for item in self.gpu_readiness()}
+        toolkit = checks.get("toolkit") or {}
+        if toolkit.get("ok"):
+            payload = self.engine_status()
+            payload["notice"] = (
+                f"The NVIDIA Container Toolkit is already installed and configured in {distro}."
+            )
+            payload["jellyfinGpuInstallLog"] = ""
+            return payload
+        configure_only = self._wsl_nvidia_ctk_installed(distro)
+        script = windows_nvidia_toolkit_script(configure_only=configure_only)
+        self.data.mkdir(parents=True, exist_ok=True)
+        script_path = self.data / "nvidia-toolkit-install.sh"
+        script_path.write_bytes(script.encode("utf-8"))
+        argv = ["wsl.exe", "-d", distro, "-u", "root", "-e", "/bin/bash", windows_to_wsl_path(script_path)]
+        if "--shutdown" in argv:
+            payload = self._windows_install_error("Hog will not shut WSL down.")
+            payload["jellyfinGpuInstallLog"] = ""
+            return payload
+        return self._windows_install_stream(
+            argv,
+            NVIDIA_TOOLKIT_INSTALL_TIMEOUT,
+            (
+                f"The NVIDIA Container Toolkit is installed in {distro}. "
+                "Docker Engine there was configured. Salad's distro was not changed. "
+                "Docker Desktop was not changed."
+            ),
+            progress=progress,
+            log_key="jellyfinGpuInstallLog",
+        )
+
+    def install_nvidia_toolkit(self, progress=None):
+        if self._is_windows():
+            return self._install_nvidia_toolkit_windows(progress=progress)
         can_install, reason = self.toolkit_helper_status()
         if not can_install:
             payload = self.engine_status()
@@ -3866,6 +4240,38 @@ class Guard:
         message = install_failure_line(log)
         payload["error"] = f"{message} See the log, or copy the commands below."
         return payload
+
+    def install_wsl(self, progress=None):
+        if not self._is_windows():
+            payload = self.engine_status()
+            payload["ok"] = False
+            payload["error"] = "WSL is a Windows component."
+            payload["dockerInstallLog"] = ""
+            return payload
+        return self._install_wsl_windows(progress=progress)
+
+    def _install_wsl_windows(self, progress=None):
+        try:
+            listed = self.windows_wsl_list()[1]
+        except Exception:
+            listed = []
+        if self._windows_wsl_ready() or listed:
+            payload = self.engine_status()
+            payload["notice"] = "WSL is already installed. Hog will not shut it down."
+            payload["dockerInstallLog"] = ""
+            return payload
+        argv = windows_wsl_install_argv()
+        if "--shutdown" in argv or "-d" in argv:
+            return self._windows_install_error("Hog will not shut WSL down or pick a distro for this install.")
+        return self._windows_install_stream(
+            argv,
+            WSL_INSTALL_TIMEOUT,
+            (
+                "WSL is installed. Hog did not add a distro, did not shut WSL down, "
+                "and did not restart the PC. If Windows asks for a restart, Hog will not do that."
+            ),
+            progress=progress,
+        )
 
     def install_docker_group(self, progress=None):
         if self._is_windows():
@@ -4517,7 +4923,72 @@ class Guard:
             "mediaPath": media_path,
         })
 
+    def _spawn_detached(self, args):
+        """Start a GUI program and return without waiting. Do not kill it on a timeout."""
+        kwargs = {
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+            "close_fds": True,
+        }
+        if os.name == "nt":
+            # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP. No CREATE_NO_WINDOW:
+            # Docker Desktop should show its own window.
+            kwargs["creationflags"] = 0x00000008 | 0x00000200
+        subprocess.Popen(list(args), **kwargs)
+
+    def _start_docker_desktop_windows(self, wait=90, pause=1.0):
+        if self.docker_running() or self.windows_docker_pipe_open():
+            return self.engine_status()
+        if not self._windows_wsl_ready() and not self.windows_wsl_list()[1]:
+            return {
+                "ok": False,
+                "error": "Docker Desktop needs WSL. Use Install WSL. Hog will not shut WSL down or restart the PC.",
+                "docker": False,
+                "items": self._offline_items(),
+            }
+        exe = self.windows_desktop_exe()
+        if exe is None:
+            return {
+                "ok": False,
+                "error": "Docker Desktop is not installed.",
+                "docker": False,
+                "items": self._offline_items(),
+            }
+        try:
+            self._scrub_windows_docker_integration()
+        except Exception:
+            pass
+        try:
+            self._spawn_detached([str(exe)])
+        except OSError:
+            return {
+                "ok": False,
+                "error": "Docker Desktop could not be started.",
+                "docker": False,
+                "items": self._offline_items(),
+            }
+        deadline = time.monotonic() + wait
+        while True:
+            if self.windows_docker_pipe_open() or self.docker_running():
+                try:
+                    self._scrub_windows_docker_integration()
+                except Exception:
+                    pass
+                return self.engine_status()
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(pause)
+        return {
+            "ok": False,
+            "error": "Docker Desktop is starting. Try again in a moment.",
+            "docker": False,
+            "items": self._offline_items(),
+        }
+
     def start_engine(self, wait=90, pause=1.0):
+        if self._is_windows():
+            return self._start_docker_desktop_windows(wait=wait, pause=pause)
         if self.docker_running():
             return self.engine_status()
         try:
@@ -4738,29 +5209,40 @@ class Guard:
         return [self.snapshot(name) for name in names]
 
     def capture(self, args, timeout=8, sock=None):
-        proc = subprocess.Popen(
-            [self.docker, *args],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            start_new_session=True,
-            env=docker_host_env(sock) if sock else None,
-        )
+        try:
+            argv, env = self._docker_cli(args, sock)
+        except RuntimeError:
+            return "", 1
+        popen_kwargs = {
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.STDOUT,
+            "text": True,
+            "env": env,
+        }
+        if not self._is_windows():
+            popen_kwargs["start_new_session"] = True
+        proc = subprocess.Popen(argv, **popen_kwargs)
         try:
             out, _ = proc.communicate(timeout=timeout)
             return out or "", proc.returncode or 0
         except subprocess.TimeoutExpired:
-            try:
-                os.killpg(proc.pid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
+            if self._is_windows():
+                proc.kill()
+            else:
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
             try:
                 out, _ = proc.communicate(timeout=2)
             except subprocess.TimeoutExpired:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+                if self._is_windows():
+                    proc.kill()
+                else:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
                 out, _ = proc.communicate(timeout=2)
             return out or "", 124
 
@@ -5638,6 +6120,8 @@ class Guard:
             if "--cap-add=NET_ADMIN" in run_args and "--cap-add=NET_RAW" not in run_args:
                 run_args = list(run_args)
                 run_args.insert(run_args.index("--cap-add=NET_ADMIN") + 1, "--cap-add=NET_RAW")
+        if tailscale:
+            run_args = with_restart_unless_stopped(run_args, image)
         result = self.run_on(run_args, timeout=300 if mounts else 180, sock=sock) if sock is not None else self.run(run_args, timeout=300 if mounts else 180)
         blob = f"{result.stderr or ''}\n{result.stdout or ''}"
         if result.returncode != 0:
@@ -6154,12 +6638,16 @@ class Guard:
 
     def _write_private(self, path, text):
         temporary = path.with_name(f".{path.name}.tmp")
-        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        if temporary.is_symlink() or path.is_symlink():
+            raise OSError("Hog will not write Samba files through a link.")
+        fd = os.open(temporary, private_write_flags(), 0o600)
         try:
             os.write(fd, text.encode("utf-8"))
         finally:
             os.close(fd)
         os.chmod(temporary, 0o600)
+        if temporary.is_symlink():
+            raise OSError("Hog will not write Samba files through a link.")
         temporary.replace(path)
 
     def samba_gateway(self):
@@ -6258,7 +6746,8 @@ class Guard:
         problem = self._stop_rm_keep_volumes(SAMBA_NAME, sock=sock)
         if problem:
             return self.samba_status(error=problem)
-        args = samba_run_args(state["user"], ip, shares, folder, os.getuid(), os.getgid())
+        uid, gid = process_owner_ids()
+        args = samba_run_args(state["user"], ip, shares, folder, uid, gid)
         result = self.run_on(args, timeout=120, sock=sock)
         if result.returncode != 0:
             blob = f"{result.stderr or ''}\n{result.stdout or ''}"
@@ -6452,13 +6941,15 @@ class Guard:
         if action == "jellyfin-gpu-clear":
             return self._mark_docker(self.set_jellyfin_gpu(False))
         if action == "jellyfin-gpu-install":
-            return self._mark_docker(self.install_nvidia_toolkit())
+            return self._mark_docker(self.install_nvidia_toolkit(progress=progress))
         if action == "docker-engine-install":
             return self._mark_docker(self.install_docker_engine(progress=progress))
         if action == "docker-desktop-install":
             return self._mark_docker(self.install_docker_desktop(progress=progress))
         if action == "docker-group-join":
             return self._mark_docker(self.install_docker_group(progress=progress))
+        if action == "docker-wsl-install":
+            return self._mark_docker(self.install_wsl(progress=progress))
         if action == "runtime-set":
             return self._mark_docker(self.set_container_runtime(name, image))
         if action == "network-list":
@@ -6744,6 +7235,8 @@ class Guard:
             if "--cap-add=NET_ADMIN" in run_args and "--cap-add=NET_RAW" not in run_args:
                 run_args = list(run_args)
                 run_args.insert(run_args.index("--cap-add=NET_ADMIN") + 1, "--cap-add=NET_RAW")
+        if "tailscale" in image.lower() or name == "tailscale":
+            run_args = with_restart_unless_stopped(run_args, image)
         result = self.container_run(name, run_args, timeout=300 if mounts else 180)
         blob = f"{result.stderr or ''}\n{result.stdout or ''}"
         if result.returncode != 0:
@@ -6834,14 +7327,18 @@ class Guard:
         with tempfile.TemporaryDirectory() as folder:
             dest = Path(folder) / "peer.png"
             try:
+                argv, env = self._docker_cli(
+                    ["cp", f"{name}:{path}", str(dest)],
+                    self.container_sock(name),
+                )
                 result = subprocess.run(
-                    [self.docker, "cp", f"{name}:{path}", str(dest)],
+                    argv,
                     capture_output=True,
                     timeout=15,
                     check=False,
-                    env=docker_host_env(self.container_sock(name)) if self.container_sock(name) else None,
+                    env=env,
                 )
-            except (OSError, subprocess.TimeoutExpired):
+            except (OSError, subprocess.TimeoutExpired, RuntimeError):
                 return b""
             if result.returncode != 0 or not dest.is_file():
                 return b""
@@ -6922,14 +7419,18 @@ class Guard:
             dest = Path(folder) / "peer.conf"
             dest.write_bytes(data)
             try:
+                argv, env = self._docker_cli(
+                    ["cp", str(dest), f"{name}:{path}"],
+                    self.container_sock(name),
+                )
                 result = subprocess.run(
-                    [self.docker, "cp", str(dest), f"{name}:{path}"],
+                    argv,
                     capture_output=True,
                     timeout=15,
                     check=False,
-                    env=docker_host_env(self.container_sock(name)) if self.container_sock(name) else None,
+                    env=env,
                 )
-            except (OSError, subprocess.TimeoutExpired):
+            except (OSError, subprocess.TimeoutExpired, RuntimeError):
                 return False
             return result.returncode == 0
 

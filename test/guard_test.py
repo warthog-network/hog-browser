@@ -182,6 +182,8 @@ class PolicyTest(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory() as folder:
             guard = Guard(folder, docker="docker")
+            guard._is_windows = lambda: False
+            guard.engine_cmd = list(ENGINE_START)
             calls = []
 
             def run_argv(args, timeout=8):
@@ -222,6 +224,8 @@ class PolicyTest(unittest.TestCase):
     def test_engine_start_reports_service_failure(self):
         with tempfile.TemporaryDirectory() as folder:
             guard = Guard(folder, docker="docker")
+            guard._is_windows = lambda: False
+            guard.engine_cmd = list(ENGINE_START)
             guard.docker_running = lambda: False
             guard.read_names = lambda: ["hog-ubuntu"]
 
@@ -1414,6 +1418,7 @@ class JellyfinGpuTest(unittest.TestCase):
     def test_readiness_reports_missing_toolkit(self):
         with tempfile.TemporaryDirectory() as folder:
             guard = Guard(folder, docker="docker")
+            guard._is_windows = lambda: False
             guard._nvidia_smi = lambda: (True, "NVIDIA GeForce RTX 3060")
             guard._native_engine_status = lambda: {
                 "ok": True,
@@ -1677,6 +1682,7 @@ class ToolkitInstallTest(unittest.TestCase):
     def test_install_falls_back_without_calling_pkexec(self):
         with tempfile.TemporaryDirectory() as folder:
             guard = Guard(folder, docker="docker")
+            guard._is_windows = lambda: False
             calls = []
             guard.docker_running = lambda: True
             guard.items = lambda: []
@@ -1697,6 +1703,7 @@ class ToolkitInstallTest(unittest.TestCase):
     def test_install_runs_fixed_pkexec_path_and_rechecks(self):
         with tempfile.TemporaryDirectory() as folder:
             guard = Guard(folder, docker="docker")
+            guard._is_windows = lambda: False
             calls = []
             state = {"ready": False}
 
@@ -1738,6 +1745,7 @@ class ToolkitInstallTest(unittest.TestCase):
     def test_install_reports_dismissed_pkexec_prompt(self):
         with tempfile.TemporaryDirectory() as folder:
             guard = Guard(folder, docker="docker")
+            guard._is_windows = lambda: False
             guard.docker_running = lambda: True
             guard.items = lambda: []
             guard.media_view = lambda: ("", [])
