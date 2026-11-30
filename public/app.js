@@ -4380,6 +4380,8 @@ function paintJellyfinGpu(payload) {
     status.textContent = "Jellyfin runs on Docker Engine with the NVIDIA GPU. Turn this off to keep it on Docker Engine without the GPU. Login and libraries do not carry over from Docker Desktop; ~/hog-shares stays the same. Use the runtime control to move it to Docker Desktop.";
   } else if (ready) {
     status.textContent = "This computer is ready. Turn this on to recreate Jellyfin on Docker Engine with --gpus all. Docker Desktop settings will not carry over.";
+  } else if (payload.dockerPlatform === "windows") {
+    status.textContent = "GPU transcoding needs the checks below. On Windows, Install Docker Engine sets up docker-ce in an Ubuntu or Debian WSL distro other than Salad, and Install Docker Desktop uses Docker's WSL 2 backend, which can use an NVIDIA GPU.";
   } else if (payload.dockerEngineCanInstall || payload.dockerDesktopCanInstall || payload.jellyfinGpuCanInstall) {
     status.textContent = "GPU transcoding needs the three checks below. Install Docker Engine, Install Docker Desktop, and Install NVIDIA toolkit run a fixed installer and Ubuntu asks for your password. Hog never stores that password. Docker Desktop cannot pass through the GPU.";
   } else {
@@ -4485,10 +4487,29 @@ function setStatusPill(id, label, tone) {
   el.className = `status-pill${tone ? ` is-${tone}` : ""}`;
 }
 
+function applyWindowsDockerCopy(payload) {
+  if (!payload || payload.dockerPlatform !== "windows") return;
+  const rows = [
+    ["docker-engine-install", "dockerEngineInstallConfirm", "dockerEngineInstallWaiting"],
+    ["docker-desktop-install", "dockerDesktopInstallConfirm", "dockerDesktopInstallWaiting"],
+    ["docker-group-join", "dockerGroupInstallConfirm", "dockerGroupInstallWaiting"],
+  ];
+  for (const [id, confirmKey, waitingKey] of rows) {
+    const button = $(id);
+    if (!button) continue;
+    if (typeof payload[confirmKey] === "string" && payload[confirmKey]) button.dataset.confirm = payload[confirmKey];
+    if (typeof payload[waitingKey] === "string" && payload[waitingKey]) button.dataset.waiting = payload[waitingKey];
+    if (typeof payload.dockerInstallLogWait === "string" && payload.dockerInstallLogWait) {
+      button.dataset.logWait = payload.dockerInstallLogWait;
+    }
+  }
+}
+
 function paintDocker(payload) {
   const state = $("docker-state");
   const button = $("start-docker");
   if (!state || !button || typeof payload.docker !== "boolean") return;
+  applyWindowsDockerCopy(payload);
   rememberRuntimes(payload);
   const engine = dockerRuntimeState.engine || {};
   const desktop = dockerRuntimeState.desktop || {};
@@ -4555,9 +4576,22 @@ function paintDocker(payload) {
   if (row) row.hidden = !(showEngine || showDesktop || showGroup || engineBusy || desktopBusy || groupBusy);
   if (hint) {
     const notes = [];
-    if (showEngine || engineBusy) notes.push("Install Docker Engine steps aside so Ubuntu can ask for your password, then adds docker-ce beside Docker Desktop and puts you in the docker group. Log out and back in after it finishes. GPU passthrough uses Engine.");
-    if (showDesktop || desktopBusy) notes.push("Install Docker Desktop steps aside for Ubuntu's password dialog. Desktop puts containers in a virtual machine, and that virtual machine cannot pass through the NVIDIA GPU.");
-    if (showGroup || groupBusy) notes.push("Add me to the docker group steps aside for Ubuntu's password dialog. Log out and back in after it finishes.");
+    const windows = payload.dockerPlatform === "windows";
+    if (showEngine || engineBusy) {
+      notes.push(windows && payload.dockerEngineInstallHint
+        ? payload.dockerEngineInstallHint
+        : "Install Docker Engine steps aside so Ubuntu can ask for your password, then adds docker-ce beside Docker Desktop and puts you in the docker group. Log out and back in after it finishes. GPU passthrough uses Engine.");
+    }
+    if (showDesktop || desktopBusy) {
+      notes.push(windows && payload.dockerDesktopInstallHint
+        ? payload.dockerDesktopInstallHint
+        : "Install Docker Desktop steps aside for Ubuntu's password dialog. Desktop puts containers in a virtual machine, and that virtual machine cannot pass through the NVIDIA GPU.");
+    }
+    if (showGroup || groupBusy) {
+      notes.push(windows && payload.dockerGroupInstallHint
+        ? payload.dockerGroupInstallHint
+        : "Add me to the docker group steps aside for Ubuntu's password dialog. Log out and back in after it finishes.");
+    }
     hint.hidden = !notes.length;
     if (notes.length) hint.textContent = notes.join(" ");
   }
@@ -8686,9 +8720,12 @@ function bind() {
   const bindDockerInstall = (id, action, confirmText, waiting) => {
     const button = $(id);
     if (!button) return;
+    button.dataset.confirm = confirmText;
+    button.dataset.waiting = waiting;
+    button.dataset.logWait = "Waiting for Ubuntu's password dialog…\nThe installer output will appear here.\n";
     button.addEventListener("click", () => {
       if (button.dataset.busy === "1") return;
-      if (!window.confirm(confirmText)) return;
+      if (!window.confirm(button.dataset.confirm || confirmText)) return;
       button.dataset.busy = "1";
       button.disabled = true;
       button.textContent = "Waiting for approval…";
@@ -8699,9 +8736,9 @@ function bind() {
       if (error) error.textContent = "";
       if (log) {
         log.hidden = false;
-        log.textContent = "Waiting for Ubuntu's password dialog…\nThe installer output will appear here.\n";
+        log.textContent = button.dataset.logWait || "Waiting for Ubuntu's password dialog…\nThe installer output will appear here.\n";
       }
-      $("docker-state").textContent = waiting;
+      $("docker-state").textContent = button.dataset.waiting || waiting;
       setStatusPill("docker-pill", "Installing", "warn");
       desktopCommand(action);
     });

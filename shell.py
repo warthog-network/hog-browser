@@ -9,7 +9,6 @@ import base64
 import hashlib
 import json
 import os
-import pty
 import re
 import secrets
 import select
@@ -19,10 +18,8 @@ import socket
 import struct
 import subprocess
 import sys
-import termios
 import threading
 import time
-import tty
 from pathlib import Path
 
 from guard import docker_host_env, docker_offline, valid_name, wallet_dir
@@ -183,6 +180,7 @@ def apply_resize(fd, payload, pid):
         return
     try:
         import fcntl
+        import termios
         fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
         os.killpg(pid, signal.SIGWINCH)
     except OSError:
@@ -439,6 +437,8 @@ class ShellHost:
                 env["HOG_DOCKER_HOST"] = f"unix://{self.docker_sock}"
             else:
                 env.pop("HOG_DOCKER_HOST", None)
+            import pty
+            import tty
             master, slave = pty.openpty()
             if self.raw:
                 tty.setraw(slave)

@@ -18,6 +18,7 @@ const {
   nativeImage,
   session,
   shell,
+  webContents,
 } = require("electron");
 const fs = require("node:fs");
 const fsp = require("node:fs/promises");
@@ -727,10 +728,26 @@ class PageHost {
     for (const [id, entry] of this.views) entry.view.setVisible(id === tabId && !this.suspended);
     if (this.shown !== tabId) {
       this.shown = tabId;
-      const wc = this.views.get(tabId).view.webContents;
-      wc.focus();
+      this.focusShownPage(this.views.get(tabId).view.webContents);
     }
     this.repaint();
+  }
+
+  // On Windows, webContents.focus() on a child view activates that view's
+  // native window, and Windows paints it as its own window for one frame.
+  // Showing the tab is enough. A click in the page focuses it on its own.
+  // If a page still holds the keyboard (a shortcut switched tabs), move the
+  // keys to the Hog window so the hidden tab does not keep them.
+  focusShownPage(wc) {
+    if (!wc || wc.isDestroyed()) return;
+    if (process.platform !== "win32") {
+      wc.focus();
+      return;
+    }
+    const focused = webContents.getFocusedWebContents();
+    if (!focused || focused.isDestroyed() || focused === win.webContents) return;
+    const owned = BrowserWindow.fromWebContents(focused) === win || this.byContents.has(focused.id);
+    if (owned) win.webContents.focus();
   }
 
   drop(tabId) {
@@ -1888,7 +1905,7 @@ const defaultBrowser = new DefaultBrowser(PREVIEW_DATA);
 const preview = { busy: false, importStatus: "", importError: "", updateStatus: "", updateError: "", updateUrl: "", updateTimer: null, updateFound: null, updateBusy: false, updateInstalled: false };
 
 function updateInstallable() {
-  return previewUpdate.canInstallDeb({ isPackaged: app.isPackaged, execPath: process.execPath });
+  return previewUpdate.canInstall({ isPackaged: app.isPackaged, execPath: process.execPath, platform: process.platform });
 }
 
 function webkitStorageFile() {
@@ -2049,9 +2066,9 @@ async function runUpdateInstall() {
   try {
     const dir = path.join(PREVIEW_DATA, "updates");
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-    fs.chmodSync(dir, 0o700);
+    try { fs.chmodSync(dir, 0o700); } catch { /* Windows does not apply this mode */ }
     for (const name of fs.readdirSync(dir)) {
-      if (name.endsWith(".deb")) fs.rmSync(path.join(dir, name), { force: true });
+      if (name.endsWith(".deb") || /_setup_x64\.exe$/i.test(name)) fs.rmSync(path.join(dir, name), { force: true });
     }
     let lastPct = -1;
     const file = await previewUpdate.downloadVerified(found, dir, {
@@ -2064,6 +2081,18 @@ async function runUpdateInstall() {
         }
       },
     });
+    if (process.platform === "win32") {
+      previewUpdate.checkWinInstaller(file, found.version);
+      preview.updateStatus = "Checked against SHA256SUMS. Installing the Windows setup…";
+      emitUpdateUi();
+      const result = await previewUpdate.installWin(file, process.execPath);
+      if (!result.ok) throw new Error(result.error);
+      preview.updateInstalled = true;
+      preview.updateStatus = `Preview ${found.version} is installing. Hog will close and reopen.`;
+      emitUpdateUi();
+      setTimeout(() => app.quit(), 600);
+      return;
+    }
     await previewUpdate.checkDebFields(file, found.version);
     preview.updateStatus = "Checked against SHA256SUMS. Hog will step aside so Ubuntu can ask for your password…";
     emitUpdateUi();

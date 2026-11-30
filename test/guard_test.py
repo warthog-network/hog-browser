@@ -1864,6 +1864,7 @@ class ToolkitInstallTest(unittest.TestCase):
 
     def _quiet_guard(self, folder):
         guard = Guard(folder, docker="docker")
+        guard._is_windows = lambda: False
         guard.docker_running = lambda: True
         guard.items = lambda: []
         guard.media_view = lambda: ("", [])

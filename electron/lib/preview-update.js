@@ -9,8 +9,13 @@
 // release's SHA256SUMS, checks the hash and the package name/version, then
 // hands the file to `pkexec /usr/libexec/hog-preview-self-update` (Ubuntu's
 // password prompt). The helper is the only command the polkit policy allows.
+// An installed Windows setup instead downloads the matching
+// hog-chromium-preview_<version>_setup_x64.exe, checks the same SHA256SUMS,
+// and runs that file against the current install folder.
 const RELEASES_URL = "https://api.github.com/repos/warthog-network/hog-browser/releases?per_page=30";
 const DEB_RE = /^hog-chromium-preview_(\d+\.\d+\.\d+(?:-preview\.\d+)?)_amd64\.deb$/;
+const WIN_SETUP_RE = /^hog-chromium-preview_(\d+\.\d+\.\d+(?:-preview\.\d+)?)_setup_x64\.exe$/;
+const WIN_EXE = "hog-chromium-preview.exe";
 const DOWNLOAD_PREFIX = "https://github.com/warthog-network/hog-browser/releases/download/";
 const UPDATE_HELPER = "/usr/libexec/hog-preview-self-update";
 // Hog's own process sets no_new_privs, so a pkexec it starts directly is not
@@ -39,19 +44,27 @@ function compareVersions(a, b) {
   return 0;
 }
 
-/** Newest preview pre-release newer than current, or null. */
-function pickUpdate(releases, current) {
+function sumsAsset(rel) {
+  const assets = Array.isArray(rel && rel.assets) ? rel.assets : [];
+  return assets.find((a) => a && a.name === "SHA256SUMS") || assets.find((a) => a && a.name === "SHA256SUMS-windows") || null;
+}
+
+/** Newest preview pre-release newer than current, or null.
+ *  Linux looks for the amd64 .deb. Windows looks for the x64 NSIS setup.
+ *  Callers that omit platform keep the .deb search the existing tests use. */
+function pickUpdate(releases, current, platform = "linux") {
+  const assetRe = platform === "win32" ? WIN_SETUP_RE : DEB_RE;
   let best = null;
   for (const rel of Array.isArray(releases) ? releases : []) {
     if (!rel || rel.draft || !rel.prerelease || !/^preview-/.test(String(rel.tag_name || ""))) continue;
     for (const asset of Array.isArray(rel.assets) ? rel.assets : []) {
-      const m = DEB_RE.exec(String(asset && asset.name));
+      const m = assetRe.exec(String(asset && asset.name));
       if (!m) continue;
       if (compareVersions(m[1], current) <= 0) continue;
       if (best && compareVersions(m[1], best.version) <= 0) continue;
       const page = String(rel.html_url || "");
       if (!page.startsWith("https://github.com/warthog-network/hog-browser/releases/")) continue;
-      const sums = rel.assets.find((a) => a && a.name === "SHA256SUMS");
+      const sums = sumsAsset(rel);
       best = {
         version: m[1],
         tag: rel.tag_name,
@@ -65,10 +78,10 @@ function pickUpdate(releases, current) {
   return best;
 }
 
-async function checkPreviewUpdate(current, fetchImpl = fetch) {
+async function checkPreviewUpdate(current, fetchImpl = fetch, platform = process.platform) {
   const res = await fetchImpl(RELEASES_URL, { headers: { Accept: "application/vnd.github+json", "User-Agent": "hog-chromium-preview" } });
   if (!res.ok) throw new Error(`GitHub answered ${res.status}`);
-  return pickUpdate(await res.json(), current);
+  return pickUpdate(await res.json(), current, platform);
 }
 
 /** "abc..  name" lines -> hash for name (lower-case hex) or "". */
@@ -93,6 +106,23 @@ function canInstallDeb({ isPackaged, execPath, env = process.env, exists = fs.ex
   return { ok: true, why: "" };
 }
 
+function canInstallWin({ isPackaged, execPath, platform = process.platform } = {}) {
+  if (platform !== "win32") return { ok: false, why: "Windows setup updates run on Windows." };
+  if (!isPackaged) return { ok: false, why: "Only the installed Windows preview can update itself. Download the new build from the release page." };
+  if (path.basename(String(execPath || "")).toLowerCase() !== WIN_EXE) return { ok: false, why: "This copy was not installed from the Windows setup." };
+  return { ok: true, why: "" };
+}
+
+function canInstall(opts = {}) {
+  return (opts.platform || process.platform) === "win32" ? canInstallWin(opts) : canInstallDeb(opts);
+}
+
+/** The downloaded setup must sit in the preview's own updates folder. */
+function inPreviewUpdatesDir(file) {
+  const parts = path.resolve(String(file || "")).split(path.sep).filter(Boolean);
+  return parts.at(-2) === "updates" && parts.at(-3) === "hog-chromium-preview";
+}
+
 function validDownloadUrl(url) {
   return typeof url === "string" && url.startsWith(DOWNLOAD_PREFIX) && !/[\s"'\\]/.test(url);
 }
@@ -100,7 +130,11 @@ function validDownloadUrl(url) {
 /** Downloads found.deb into dir and checks it against the release's SHA256SUMS.
  *  -> path of the verified .deb. Throws with a readable message. */
 async function downloadVerified(found, dir, { fetchImpl = fetch, onProgress = () => {} } = {}) {
-  if (!found || !validDownloadUrl(found.debUrl)) throw new Error("The release has no preview .deb to download.");
+  if (!found || !validDownloadUrl(found.debUrl)) {
+    throw new Error(String(found && found.deb || "").endsWith(".exe")
+      ? "The release has no preview installer to download."
+      : "The release has no preview .deb to download.");
+  }
   if (!validDownloadUrl(found.sumsUrl)) throw new Error("The release has no SHA256SUMS, so the download cannot be checked.");
   const headers = { "User-Agent": "hog-chromium-preview" };
   const sumsRes = await fetchImpl(found.sumsUrl, { headers, redirect: "follow" });
@@ -203,6 +237,63 @@ function installDeb(file, spawnImpl = spawn, exists = fs.existsSync, env = proce
   });
 }
 
+function readMagic(file) {
+  const fd = fs.openSync(file, "r");
+  try {
+    const buf = Buffer.alloc(2);
+    const n = fs.readSync(fd, buf, 0, 2, 0);
+    return n === 2 ? buf.toString("ascii") : "";
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/** The setup file name must be this preview version, and the bytes must be a Windows program. */
+function checkWinInstaller(file, version) {
+  const base = path.basename(String(file || ""));
+  const m = WIN_SETUP_RE.exec(base);
+  if (!m) throw new Error("The download is not the Windows preview setup.");
+  if (m[1] !== version) throw new Error(`The setup is version ${m[1]}, expected ${version}.`);
+  if (readMagic(file) !== "MZ") throw new Error("The download is not a Windows program.");
+}
+
+/** Start the checked NSIS setup. It closes Hog, replaces this install, and reopens it.
+ *  /D= is the current install folder and must stay the last argument, unquoted. */
+function installWin(file, execPath, spawnImpl = spawn) {
+  return new Promise((resolve) => {
+    const resolved = path.resolve(String(file || ""));
+    if (!inPreviewUpdatesDir(resolved) || !WIN_SETUP_RE.test(path.basename(resolved))) {
+      return resolve({ ok: false, error: "Bad installer path." });
+    }
+    if (readMagic(resolved) !== "MZ") return resolve({ ok: false, error: "The download is not a Windows program." });
+    if (path.basename(String(execPath || "")).toLowerCase() !== WIN_EXE) {
+      return resolve({ ok: false, error: "This copy was not installed from the Windows setup." });
+    }
+    const dir = path.dirname(path.resolve(execPath));
+    if (!dir || /["\r\n]/.test(dir)) return resolve({ ok: false, error: "The install folder cannot be used." });
+    let settled = false;
+    const done = (result) => {
+      if (settled) return;
+      settled = true;
+      resolve(result);
+    };
+    let child;
+    try {
+      child = spawnImpl(resolved, ["--updated", "/S", "--force-run", `/D=${dir}`], {
+        detached: true,
+        stdio: "ignore",
+        windowsHide: true,
+        windowsVerbatimArguments: true,
+      });
+    } catch (error) {
+      return done({ ok: false, error: error.message });
+    }
+    if (child && typeof child.unref === "function") child.unref();
+    if (child && typeof child.on === "function") child.on("error", (error) => done({ ok: false, error: error.message }));
+    done({ ok: true, quit: true });
+  });
+}
+
 
 const RELEASES_PAGE = "https://github.com/warthog-network/hog-browser/releases";
 
@@ -232,7 +323,7 @@ function uiPayload({
     updateAvailable: available,
     releaseUrl: page,
     assetName: (found && found.deb) || "",
-    manualCommand: found && found.deb ? `sudo apt install ./${found.deb}` : "",
+    manualCommand: found && found.deb ? (String(found.deb).endsWith(".exe") ? found.deb : `sudo apt install ./${found.deb}`) : "",
     updateCanInstall: Boolean(helperOk && available && !busy),
     updateHelperReady: helperOk,
     updateHelperReason: helperOk ? "" : (canInstall && canInstall.why) || "",
@@ -255,9 +346,14 @@ module.exports = {
   hashFor,
   debianVersion,
   canInstallDeb,
+  canInstallWin,
+  canInstall,
+  inPreviewUpdatesDir,
   validDownloadUrl,
   downloadVerified,
   checkDebFields,
+  checkWinInstaller,
   installDeb,
+  installWin,
   uiPayload,
 };

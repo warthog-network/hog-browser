@@ -100,13 +100,19 @@ views stacked above the page view:
   desktop location service; GNOME Settings → Privacy → Location Services
   decides, `geoclue-locate.py` via python3-gi), **BeaconDB** (beacondb.net,
   open; locates by IP address, about city level) or **Off**.
-- **Preview updates** check GitHub pre-releases tagged `preview-*` that carry a
-  `hog-chromium-preview_<version>_amd64.deb` and a `SHA256SUMS`. **Install
-  update** (installed .deb only) downloads both, checks the hash and the
-  package name and version, then steps the window aside and runs
+- **Preview updates** check GitHub pre-releases tagged `preview-*`. Linux
+  looks for `hog-chromium-preview_<version>_amd64.deb`. Windows looks for
+  `hog-chromium-preview_<version>_setup_x64.exe`. Both need a `SHA256SUMS`
+  (or `SHA256SUMS-windows` for the setup). **Install update** on an installed
+  .deb downloads the package, checks the hash and the package name and version,
+  then steps the window aside and runs
   `pkexec /usr/libexec/hog-preview-self-update` on the file. That helper is
   the only command its polkit policy allows, and Ubuntu asks for the password
-  in the system prompt. **Restart now** relaunches. The
+  in the system prompt. **Restart now** relaunches. On an installed Windows
+  setup, the same button downloads the NSIS installer, checks the hash and
+  that the file is a Windows program named for that version, then runs it
+  against the current install folder. The setup closes Hog and reopens it.
+  A copy started from source does not install updates itself. The
   WebKit Hog's updater reads `/releases/latest`, which never includes
   pre-releases, so it cannot be affected. Checks are off by default; nothing is
   found until a preview pre-release is published.
@@ -130,8 +136,12 @@ Window: the top bar's empty space and the ⋮⋮ grip move the window; the edges
 resize it (a 5 px band inside the edge on X11; on Wayland, where Electron 45
 runs natively by default, GTK draws a shadow with a resize border outside).
 
-Windows: CI also builds an unsigned NSIS installer and zip (artifact only,
-untested; Containers, Samba and Tailscale need Linux).
+Windows: CI also builds an unsigned NSIS installer and zip. Install Docker
+Engine and Install Docker Desktop work on Windows (docker-ce in an Ubuntu or
+Debian WSL distro, and Docker's official Desktop installer). Hog does not
+install into a Salad WSL distro. Samba and Tailscale still need a running
+Docker daemon. The container helper is `guard.py`, so Windows needs Python 3
+(`py -3`, `python`, or `python3`).
 
 ## What maps to what
 

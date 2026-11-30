@@ -191,6 +191,66 @@ test("regular Updates section payload: idle, available, busy, installed", () => 
   assert.equal(fail.error, "GitHub answered 500");
 });
 
+test("windows preview updates use the NSIS setup, not the .deb", async () => {
+  const crypto = await import("node:crypto");
+  const { EventEmitter } = await import("node:events");
+  const version = "0.1.40-preview.37";
+  const name = `hog-chromium-preview_${version}_setup_x64.exe`;
+  const debName = `hog-chromium-preview_${version}_amd64.deb`;
+  const tag = "preview-0.1.40-37";
+  const base = `${up.DOWNLOAD_PREFIX}${tag}/`;
+  const release = {
+    tag_name: tag,
+    prerelease: true,
+    draft: false,
+    html_url: `https://github.com/warthog-network/hog-browser/releases/tag/${tag}`,
+    assets: [
+      { name: debName, browser_download_url: base + debName },
+      { name, browser_download_url: base + name },
+      { name: "SHA256SUMS-windows", browser_download_url: `${base}SHA256SUMS-windows` },
+    ],
+  };
+  assert.equal(up.pickUpdate([release], "0.1.40-preview.36", "linux").deb, debName);
+  const win = up.pickUpdate([release], "0.1.40-preview.36", "win32");
+  assert.equal(win.version, version);
+  assert.equal(win.deb, name);
+  assert.equal(win.sumsUrl, `${base}SHA256SUMS-windows`);
+  assert.equal(up.pickUpdate([release], version, "win32"), null);
+  assert.equal(up.canInstallWin({ isPackaged: false, execPath: "hog-chromium-preview.exe", platform: "win32" }).ok, false);
+  assert.equal(up.canInstallWin({ isPackaged: true, execPath: "C:\\Apps\\electron.exe", platform: "win32" }).ok, false);
+  const installed = path.join("C:\\Apps", "hog-chromium-preview.exe");
+  assert.equal(up.canInstall({ isPackaged: true, execPath: installed, platform: "win32" }).ok, true);
+
+  const bytes = Buffer.from("MZ-setup");
+  const hex = crypto.createHash("sha256").update(bytes).digest("hex");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "hogwin-"));
+  const updates = path.join(root, "hog-chromium-preview", "updates");
+  fs.mkdirSync(updates, { recursive: true });
+  const fetchWith = (sums, body) => async (url) => (String(url).endsWith("SHA256SUMS-windows") ? new Response(sums) : new Response(body, { headers: { "content-length": String(body.length) } }));
+  const file = await up.downloadVerified(win, updates, { fetchImpl: fetchWith(`${hex}  ${name}\n`, bytes) });
+  assert.equal(path.basename(file), name);
+  up.checkWinInstaller(file, version);
+  await assert.rejects(async () => up.checkWinInstaller(file, "0.1.40-preview.36"), /expected/);
+
+  const calls = [];
+  const fakeSpawn = () => {
+    const child = new EventEmitter();
+    return (cmd, args) => {
+      calls.push([cmd, ...args]);
+      return child;
+    };
+  };
+  const exe = path.join(root, "Programs", "hog-chromium-preview.exe");
+  const started = await up.installWin(file, exe, fakeSpawn());
+  assert.deepEqual(started, { ok: true, quit: true });
+  assert.deepEqual(calls[0], [file, "--updated", "/S", "--force-run", `/D=${path.dirname(exe)}`]);
+  assert.equal((await up.installWin(path.join(updates, "other.exe"), exe, fakeSpawn())).ok, false);
+  assert.equal((await up.installWin(file, path.join(root, "electron.exe"), fakeSpawn())).ok, false);
+  const payload = up.uiPayload({ version: "0.1.40-preview.36", found: win, canInstall: { ok: true, why: "" } });
+  assert.equal(payload.manualCommand, name);
+  assert.equal(payload.updateCanInstall, true);
+});
+
 test("preview self-update helper refuses unexpected paths before it can run apt", () => {
   const helper = path.join(path.dirname(new URL(import.meta.url).pathname), "../packaging/hog-preview-self-update");
   const bad = spawnSync(helper, ["/tmp/evil.deb"], { encoding: "utf8" });

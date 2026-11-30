@@ -17,6 +17,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -356,6 +357,228 @@ def nvidia_toolkit_install_commands(configure_only=False):
 
 def docker_group_commands():
     return ['sudo usermod -aG docker "$USER"']
+
+
+# Windows Docker. Linux keeps the pkexec helpers above. These paths never
+# target a Salad WSL distro and never shut WSL down (that would stop Salad).
+WINDOWS_DESKTOP_INSTALLER_URL = "https://desktop.docker.com/win/main/amd64/Docker%20Desktop%20Installer.exe"
+WINDOWS_DESKTOP_INSTALLER_NAME = "Docker Desktop Installer.exe"
+WINDOWS_DOCKER_PIPE = "\\\\.\\pipe\\docker_engine"
+WINDOWS_DOCKER_HOST = "npipe:////./pipe/docker_engine"
+WINDOWS_ENGINE_SCRIPT_NAME = "docker-engine-install.sh"
+SALAD_DISTRO_RE = re.compile(r"salad", re.I)
+WSL_DISTRO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+WSL_USER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9._-]{0,31}$")
+
+
+def docker_download_host_ok(host):
+    name = str(host or "").lower().rstrip(".")
+    return name == "docker.com" or name.endswith(".docker.com")
+
+
+def wsl_distro_allowed(name):
+    """True for a distro Hog may install into. Salad and Docker Desktop's distros are refused."""
+    text = str(name or "")
+    if not WSL_DISTRO_RE.fullmatch(text):
+        return False
+    if SALAD_DISTRO_RE.search(text):
+        return False
+    if text.lower().startswith("docker-desktop"):
+        return False
+    return True
+
+
+def decode_wsl_text(blob):
+    if isinstance(blob, str):
+        return blob.replace("\x00", "")
+    data = bytes(blob or b"")
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")) or b"\x00" in data[:8]:
+        return data.decode("utf-16", "replace").replace("\x00", "")
+    return data.decode("utf-8", "replace")
+
+
+def parse_wsl_verbose(text):
+    """Return (default distro, all names) from `wsl.exe -l -v`."""
+    default = ""
+    names = []
+    for raw in str(text or "").replace("\x00", "").splitlines():
+        line = raw.strip()
+        if not line or "Windows Subsystem" in line:
+            continue
+        starred = line.startswith("*")
+        body = line.lstrip("*").strip()
+        parts = re.split(r"\s{2,}", body)
+        name = parts[0].strip() if parts else ""
+        if not name or name.upper() == "NAME":
+            continue
+        names.append(name)
+        if starred and not default:
+            default = name
+    return default, names
+
+
+def windows_engine_distro(names):
+    """Ubuntu or Debian only. The Engine installer is apt, and Salad is never a candidate."""
+    allowed = [name for name in names if wsl_distro_allowed(name)]
+    for name in allowed:
+        if name.lower() == "ubuntu":
+            return name
+    for name in allowed:
+        lowered = name.lower()
+        if lowered.startswith("ubuntu") or lowered.startswith("debian"):
+            return name
+    return ""
+
+
+def windows_to_wsl_path(path):
+    text = str(path or "")
+    match = re.match(r"^([A-Za-z]):[\\/](.*)$", text)
+    if not match:
+        return text.replace("\\", "/")
+    rest = match.group(2).replace("\\", "/")
+    drive = match.group(1).lower()
+    if rest:
+        return f"/mnt/{drive}/{rest}"
+    return f"/mnt/{drive}"
+
+
+def windows_engine_install_script():
+    """docker-ce install, as root, with sudo removed. usermod is a separate fixed call.
+
+    The apt suite is chosen inside the WSL distro. The Windows host has no
+    /etc/os-release, so the Linux helper's host detection cannot be reused.
+    """
+    lines = [
+        "set -eu",
+        "distro=ubuntu",
+        "if [ -r /etc/os-release ]; then",
+        "  . /etc/os-release",
+        "  like=\" ${ID_LIKE:-} \"",
+        "  if [ -n \"${UBUNTU_CODENAME:-}\" ] || [ \"${ID:-}\" = ubuntu ] || printf '%s' \"$like\" | grep -q ' ubuntu '; then",
+        "    distro=ubuntu",
+        "  elif [ \"${ID:-}\" = debian ] || printf '%s' \"$like\" | grep -q ' debian '; then",
+        "    distro=debian",
+        "  fi",
+        "fi",
+    ]
+    baked, _codename = docker_repo_distro()
+    for command in docker_engine_install_commands():
+        if "usermod" in command:
+            continue
+        lines.append(
+            command.replace("sudo ", "").replace(
+                f"https://download.docker.com/linux/{baked}",
+                "https://download.docker.com/linux/${distro}",
+            )
+        )
+    return "\n".join(lines) + "\n"
+
+
+def windows_desktop_install_args():
+    # Per-user install, WSL 2 backend, Linux containers. No Windows containers.
+    return ["install", "--user", "--accept-license", "--backend=wsl-2", "--no-windows-containers"]
+
+
+def windows_desktop_exe_candidates():
+    roots = []
+    for key in ("ProgramW6432", "ProgramFiles"):
+        value = os.environ.get(key)
+        if value:
+            roots.append(Path(value))
+    local = os.environ.get("LOCALAPPDATA")
+    if local:
+        roots.append(Path(local) / "Programs")
+        roots.append(Path(local))
+    seen = set()
+    out = []
+    for root in roots:
+        path = root / "Docker" / "Docker" / "Docker Desktop.exe"
+        key = str(path).lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(path)
+    if local:
+        path = Path(local) / "Docker" / "Docker Desktop.exe"
+        if str(path).lower() not in seen:
+            out.append(path)
+    return out
+
+
+def windows_desktop_start_argv():
+    for path in windows_desktop_exe_candidates():
+        try:
+            if path.is_file():
+                return [str(path)]
+        except OSError:
+            continue
+    program = os.environ.get("ProgramFiles") or r"C:\Program Files"
+    return [str(Path(program) / "Docker" / "Docker" / "Docker Desktop.exe")]
+
+
+def windows_pipe_exists(path=None):
+    if os.name != "nt":
+        return False
+    target = path or WINDOWS_DOCKER_PIPE
+    try:
+        return os.path.exists(target)
+    except OSError:
+        return False
+
+
+def scrub_docker_wsl_integration(payload, default_distro=""):
+    """Drop Salad from Docker Desktop's WSL integration list.
+
+    When Salad's distro is the default, also turn off integration with the
+    default distro. Other distros the user already listed are left in place.
+    """
+    out = dict(payload) if isinstance(payload, dict) else {}
+    names = out.get("integratedWslDistros")
+    if not isinstance(names, list):
+        names = []
+    out["integratedWslDistros"] = [
+        name for name in names if isinstance(name, str) and not SALAD_DISTRO_RE.search(name)
+    ]
+    if SALAD_DISTRO_RE.search(str(default_distro or "")):
+        out["enableIntegrationWithDefaultWslDistro"] = False
+    return out
+
+
+def windows_docker_copy(distro):
+    engine_target = distro or "an Ubuntu or Debian WSL distro"
+    return {
+        "dockerPlatform": "windows",
+        "dockerEngineDistro": distro or "",
+        "dockerEngineInstallConfirm": (
+            f"Install Docker Engine (docker-ce) in {engine_target}? "
+            "Hog restarts only that distro, then apt installs docker-ce. "
+            "Salad's distro is not used, Docker Desktop is not removed, and Hog does not restart the PC."
+        ),
+        "dockerDesktopInstallConfirm": (
+            "Install Docker Desktop for Windows? Hog downloads Docker's official installer and runs it "
+            "for this user with the WSL 2 backend. Hog does not attach Docker to Salad's WSL distro "
+            "and does not restart the PC. On Windows that WSL 2 engine can use an NVIDIA GPU."
+        ),
+        "dockerGroupInstallConfirm": (
+            f"Add this account to the docker group in {engine_target}? "
+            "Open a new terminal in that distro after it finishes. Salad's distro is not changed."
+        ),
+        "dockerEngineInstallWaiting": f"Installing Docker Engine in {engine_target}. Salad is not changed.",
+        "dockerDesktopInstallWaiting": "Downloading Docker's Windows installer, then running it for this user.",
+        "dockerGroupInstallWaiting": f"Adding this account to the docker group in {engine_target}.",
+        "dockerInstallLogWait": "The installer output will appear here.\n",
+        "dockerEngineInstallHint": (
+            f"Install Docker Engine installs docker-ce in {engine_target}. "
+            "Salad's distro is left alone. GPU passthrough uses this engine."
+        ),
+        "dockerDesktopInstallHint": (
+            "Install Docker Desktop downloads Docker's official Windows installer and runs it for this user "
+            "with WSL 2. That engine can use an NVIDIA GPU. Hog does not attach it to Salad."
+        ),
+        "dockerGroupInstallHint": (
+            f"Add me to the docker group runs inside {engine_target}. Open a new terminal there after it finishes."
+        ),
+    }
 
 
 def account_in_group(group_name, username=None):
@@ -2274,7 +2497,10 @@ class Guard:
     def __init__(self, data_dir, docker="docker", engine_cmd=None, origin="http://127.0.0.1:4188"):
         self.data = wallet_dir(data_dir)
         self.docker = docker
-        self.engine_cmd = list(engine_cmd or ENGINE_START)
+        if engine_cmd is None and os.name == "nt":
+            self.engine_cmd = windows_desktop_start_argv()
+        else:
+            self.engine_cmd = list(engine_cmd or ENGINE_START)
         self.path = self.data / "containers.json"
         from shell import ShellHost
         self.shell = ShellHost(self.data, docker=self.docker, origin=origin)
@@ -2317,6 +2543,78 @@ class Guard:
             kwargs["env"] = env
         return subprocess.run(list(args), **kwargs)
 
+    def _run_argv_stream_windows(self, args, timeout=8, on_text=None):
+        """Same contract as run_argv_stream. select() cannot wait on a Windows pipe."""
+        proc = subprocess.Popen(
+            list(args),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            bufsize=0,
+        )
+        collected = bytearray()
+        lock = threading.Lock()
+        done = threading.Event()
+
+        def reader():
+            try:
+                while True:
+                    chunk = proc.stdout.read(65536)
+                    if not chunk:
+                        break
+                    with lock:
+                        collected.extend(chunk)
+            except OSError:
+                return
+            finally:
+                done.set()
+
+        threading.Thread(target=reader, daemon=True).start()
+        started = time.monotonic()
+        last_emit = 0.0
+
+        def snapshot():
+            with lock:
+                blob = bytes(collected)
+            if args and Path(str(args[0])).name.lower() == "wsl.exe":
+                return decode_wsl_text(blob)
+            return blob.decode("utf-8", "replace")
+
+        def emit(force=False):
+            nonlocal last_emit
+            if not on_text:
+                return
+            now = time.monotonic()
+            if not force and now - last_emit < 0.12:
+                return
+            last_emit = now
+            try:
+                on_text(snapshot())
+            except Exception:
+                return
+
+        timed_out = False
+        while not done.is_set():
+            if time.monotonic() - started > timeout:
+                timed_out = True
+                break
+            done.wait(0.12)
+            emit()
+        if timed_out:
+            proc.kill()
+            done.wait(3)
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                pass
+            raise subprocess.TimeoutExpired(list(args), timeout, output=snapshot())
+        try:
+            code = proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            code = proc.wait(timeout=3)
+        emit(force=True)
+        return subprocess.CompletedProcess(list(args), 1 if code is None else code, snapshot(), "")
+
     def run_argv_stream(self, args, timeout=8, on_text=None):
         """Run a command and report combined output as it arrives.
 
@@ -2325,6 +2623,8 @@ class Guard:
         hide lines from select. Output is capped in the caller. The process
         is killed only when the timeout fires.
         """
+        if os.name == "nt":
+            return self._run_argv_stream_windows(args, timeout=timeout, on_text=on_text)
         proc = subprocess.Popen(
             list(args),
             stdout=subprocess.PIPE,
@@ -2517,7 +2817,545 @@ class Guard:
             return self.engine_sock()
         return None
 
+    def _is_windows(self):
+        return os.name == "nt"
+
+    def run_wsl(self, args, timeout=8):
+        """Run wsl.exe. Refuses Salad, Docker Desktop's distros, and wsl --shutdown."""
+        argv = [str(part) for part in args]
+        if not argv or Path(argv[0]).name.lower() != "wsl.exe":
+            raise RuntimeError("Hog will not run that command.")
+        if "--shutdown" in argv:
+            raise RuntimeError("Hog will not shut down WSL.")
+        for flag in ("-d", "-t", "--distribution", "--terminate"):
+            if flag not in argv:
+                continue
+            index = argv.index(flag)
+            distro = argv[index + 1] if index + 1 < len(argv) else ""
+            if not wsl_distro_allowed(distro):
+                raise RuntimeError("Hog will not use that WSL distro.")
+        try:
+            result = subprocess.run(argv, capture_output=True, timeout=timeout, check=False)
+        except FileNotFoundError as exc:
+            raise RuntimeError("WSL is not installed.") from exc
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError("WSL took too long.") from exc
+        return subprocess.CompletedProcess(
+            argv,
+            result.returncode,
+            decode_wsl_text(result.stdout or b""),
+            decode_wsl_text(result.stderr or b""),
+        )
+
+    def windows_wsl_list(self):
+        try:
+            result = self.run_wsl(["wsl.exe", "-l", "-v"], timeout=8)
+        except (RuntimeError, OSError):
+            return "", []
+        return parse_wsl_verbose(result.stdout or "")
+
+    def windows_engine_distro_name(self):
+        _default, names = self.windows_wsl_list()
+        return windows_engine_distro(names)
+
+    def windows_desktop_exe(self):
+        for path in windows_desktop_exe_candidates():
+            try:
+                if path.is_file():
+                    return path
+            except OSError:
+                continue
+        return None
+
+    def windows_docker_pipe_open(self):
+        return windows_pipe_exists()
+
+    def docker_info_on_host(self, host, timeout=4):
+        env = os.environ.copy()
+        env["DOCKER_HOST"] = str(host or "")
+        env.pop("DOCKER_CONTEXT", None)
+        env.pop("DOCKER_MACHINE_NAME", None)
+        try:
+            result = self.run_argv([self.docker, "info", "--format", "{{json .}}"], timeout=timeout, env=env)
+        except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+            return None
+        blob = f"{result.stderr or ''}\n{result.stdout or ''}"
+        if result.returncode != 0 or docker_offline(blob):
+            return None
+        try:
+            payload = json.loads((result.stdout or "").strip() or "null")
+        except json.JSONDecodeError:
+            return None
+        return payload if isinstance(payload, dict) else None
+
+    def _windows_engine_probe(self):
+        status = {
+            "ok": False,
+            "installed": False,
+            "running": False,
+            "permission": True,
+            "info": None,
+            "distro": "",
+        }
+        try:
+            distro = self.windows_engine_distro_name()
+        except Exception:
+            return status
+        if not wsl_distro_allowed(distro):
+            return status
+        status["distro"] = distro
+        try:
+            result = self.run_wsl(
+                ["wsl.exe", "-d", distro, "-e", "docker", "info", "--format", "{{json .}}"],
+                timeout=8,
+            )
+        except (RuntimeError, OSError):
+            return status
+        blob = f"{result.stderr or ''}\n{result.stdout or ''}"
+        lowered = blob.lower()
+        if (
+            "execvpe" in lowered
+            or "command not found" in lowered
+            or ("no such file" in lowered and "docker" in lowered)
+            or "there is no distribution" in lowered
+        ):
+            return status
+        status["installed"] = True
+        if "permission denied" in lowered:
+            status["permission"] = False
+            return status
+        if result.returncode != 0 or docker_offline(blob):
+            return status
+        try:
+            info = json.loads((result.stdout or "").strip() or "null")
+        except json.JSONDecodeError:
+            info = None
+        if not isinstance(info, dict) or is_desktop_engine(info):
+            status["installed"] = False
+            status["info"] = info if isinstance(info, dict) else None
+            return status
+        status["running"] = True
+        status["ok"] = True
+        status["info"] = info
+        return status
+
+    def _windows_engine_runtime_status(self):
+        engine = self._windows_engine_probe()
+        distro = str(engine.get("distro") or "")
+        status = {
+            "id": RUNTIME_ENGINE,
+            "label": "Docker Engine",
+            "ok": bool(engine.get("ok")),
+            "available": bool(engine.get("installed") or engine.get("ok")),
+            "permission": bool(engine.get("permission", True)),
+            "distro": distro,
+            "detail": "",
+        }
+        if engine.get("ok"):
+            status["detail"] = f"Docker Engine is installed and running in the {distro} WSL distro."
+        elif engine.get("installed") and not engine.get("permission", True):
+            status["available"] = True
+            status["detail"] = (
+                f"Docker Engine is installed in {distro}. Add this account to the docker group there, "
+                "then open a new terminal."
+            )
+        elif engine.get("installed"):
+            status["detail"] = f"Docker Engine is installed in {distro} but it is not running."
+        elif is_desktop_engine(engine.get("info")):
+            status["detail"] = (
+                f"The {distro} distro is using Docker Desktop, not docker-ce. "
+                "Turn off Docker Desktop WSL integration for that distro before installing Docker Engine."
+            )
+        elif not distro:
+            status["detail"] = (
+                "Install an Ubuntu or Debian WSL distro first. "
+                "Hog will not install Docker Engine into Salad's distro."
+            )
+        else:
+            status["detail"] = (
+                f"Install Docker Engine (docker-ce) in the {distro} WSL distro. Salad's distro is not used."
+            )
+        return status
+
+    def _windows_desktop_status(self):
+        status = {
+            "id": RUNTIME_DESKTOP,
+            "label": "Docker Desktop",
+            "ok": False,
+            "available": False,
+            "detail": "Docker Desktop is not installed.",
+        }
+        exe = self.windows_desktop_exe()
+        try:
+            pipe = bool(self.windows_docker_pipe_open())
+        except Exception:
+            pipe = False
+        if exe is None and not pipe:
+            return status
+        if exe is not None:
+            status["available"] = True
+        if not pipe:
+            status["detail"] = "Docker Desktop is installed, but it is not running. Press Start Docker."
+            return status
+        try:
+            info = self.docker_info_on_host(WINDOWS_DOCKER_HOST)
+        except Exception:
+            info = None
+        if isinstance(info, dict) and (is_desktop_engine(info) or exe is not None):
+            status["available"] = True
+            status["ok"] = True
+            status["detail"] = "Docker Desktop is running."
+            return status
+        try:
+            running = bool(self.docker_running())
+        except Exception:
+            running = False
+        if running and exe is not None:
+            status["ok"] = True
+            status["detail"] = "Docker Desktop is running."
+            return status
+        if exe is not None:
+            status["detail"] = "Docker Desktop is installed, but it is not running. Press Start Docker."
+        return status
+
+    def _wsl_default_user(self, distro):
+        if not wsl_distro_allowed(distro):
+            return ""
+        try:
+            result = self.run_wsl(["wsl.exe", "-d", distro, "-e", "whoami"], timeout=15)
+        except (RuntimeError, OSError):
+            return ""
+        if result.returncode != 0:
+            return ""
+        lines = [line.strip() for line in (result.stdout or "").splitlines() if line.strip()]
+        name = lines[-1] if lines else ""
+        if not WSL_USER_RE.fullmatch(name) or name == "root":
+            return ""
+        return name
+
+    def _download_windows_desktop_installer(self, dest, on_text=None):
+        dest = Path(dest)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        temporary = dest.with_name(dest.name + ".part")
+        url = WINDOWS_DESKTOP_INSTALLER_URL
+        parsed = urllib.parse.urlparse(url)
+        if parsed.scheme != "https" or not docker_download_host_ok(parsed.hostname):
+            raise RuntimeError("Docker Desktop can only be downloaded from Docker's site.")
+
+        class Handler(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                host = urllib.parse.urlparse(newurl).hostname
+                if urllib.parse.urlparse(newurl).scheme != "https" or not docker_download_host_ok(host):
+                    raise urllib.error.URLError("refused a redirect away from Docker's site")
+                return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+        opener = urllib.request.build_opener(Handler)
+        request = urllib.request.Request(url, headers={"User-Agent": "hog-browser"})
+        total = 0
+        try:
+            with opener.open(request, timeout=60) as response:
+                final = urllib.parse.urlparse(response.geturl())
+                if final.scheme != "https" or not docker_download_host_ok(final.hostname):
+                    raise RuntimeError("Docker Desktop can only be downloaded from Docker's site.")
+                with temporary.open("wb") as handle:
+                    while True:
+                        chunk = response.read(256 * 1024)
+                        if not chunk:
+                            break
+                        handle.write(chunk)
+                        total += len(chunk)
+                        if on_text:
+                            on_text(f"Downloading Docker Desktop installer… {total // (1024 * 1024)} MB\n")
+        except Exception:
+            try:
+                temporary.unlink()
+            except OSError:
+                pass
+            raise
+        if total < 1_000_000:
+            try:
+                temporary.unlink()
+            except OSError:
+                pass
+            raise RuntimeError("The Docker Desktop installer download was incomplete.")
+        temporary.replace(dest)
+        return dest
+
+    def _scrub_windows_docker_integration(self):
+        default, _names = self.windows_wsl_list()
+        appdata = os.environ.get("APPDATA")
+        if not appdata:
+            return
+        root = Path(appdata) / "Docker"
+        wrote = False
+        for path in (root / "settings-store.json", root / "settings.json"):
+            if not path.is_file():
+                continue
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if not isinstance(raw, dict):
+                continue
+            updated = scrub_docker_wsl_integration(raw, default)
+            wrote = True
+            if updated == raw:
+                continue
+            temporary = path.with_suffix(".json.tmp")
+            temporary.write_text(json.dumps(updated, indent=2) + "\n", encoding="utf-8")
+            temporary.replace(path)
+        if wrote or not SALAD_DISTRO_RE.search(default or ""):
+            return
+        root.mkdir(parents=True, exist_ok=True)
+        path = root / "settings-store.json"
+        if path.exists():
+            return
+        path.write_text(json.dumps(scrub_docker_wsl_integration({}, default), indent=2) + "\n", encoding="utf-8")
+
+    def _windows_install_error(self, message, log=""):
+        payload = self.engine_status()
+        payload["ok"] = False
+        payload["error"] = str(message or "The install did not finish.")[:300]
+        payload["dockerInstallLog"] = (log or "")[-8000:]
+        return payload
+
+    def _windows_install_stream(self, argv, timeout, success_notice, progress=None):
+        live = {"docker": False, "dockerInstallLive": True}
+        try:
+            live["docker"] = bool(self.docker_running())
+        except Exception:
+            live["docker"] = False
+        try:
+            live.update(self.docker_install_fields())
+        except Exception:
+            pass
+
+        def emit_log(text):
+            if not progress:
+                return
+            payload = dict(live)
+            payload.pop("ok", None)
+            payload.pop("error", None)
+            payload.pop("notice", None)
+            payload["dockerInstallLog"] = (text or "")[-8000:]
+            payload["dockerInstallLive"] = True
+            try:
+                progress(payload)
+            except Exception:
+                return
+
+        try:
+            result = self.run_argv_stream(list(argv), timeout=timeout, on_text=emit_log)
+        except FileNotFoundError:
+            return self._windows_install_error("The installer could not be started.")
+        except subprocess.TimeoutExpired as exc:
+            output = f"{getattr(exc, 'stdout', '') or ''}{getattr(exc, 'stderr', '') or ''}".strip()
+            return self._windows_install_error("The install took too long. Try again.", output)
+        log = f"{result.stdout or ''}{result.stderr or ''}".strip()
+        payload = self.engine_status()
+        payload["dockerInstallLog"] = log[-8000:]
+        if result.returncode in {0, 3010}:
+            payload["ok"] = True
+            payload["error"] = ""
+            notice = success_notice
+            if result.returncode == 3010:
+                notice = f"{notice} Windows asked for a restart. Hog will not restart the PC."
+            payload["notice"] = notice
+            return payload
+        payload["ok"] = False
+        payload["error"] = f"{install_failure_line(log)} See the log, or try again."
+        return payload
+
+    def _install_docker_engine_windows(self, progress=None):
+        distro = self.windows_engine_distro_name()
+        if not wsl_distro_allowed(distro):
+            return self._windows_install_error(
+                "Hog installs Docker Engine with apt inside an Ubuntu or Debian WSL distro. "
+                "None is available, and Hog will not install into Salad's distro."
+            )
+        probe = self._windows_engine_probe()
+        if probe.get("ok"):
+            payload = self.engine_status()
+            payload["notice"] = f"Docker Engine is already installed and running in {distro}."
+            payload["dockerInstallLog"] = ""
+            return payload
+        if is_desktop_engine(probe.get("info")):
+            return self._windows_install_error(
+                f"The {distro} distro is using Docker Desktop, not docker-ce. "
+                "Turn off Docker Desktop WSL integration for that distro, then try again."
+            )
+        try:
+            self.run_wsl(
+                [
+                    "wsl.exe", "-d", distro, "-u", "root", "-e", "sh", "-c",
+                    "grep -qs '^systemd=true' /etc/wsl.conf || printf '%s\\n' '[boot]' 'systemd=true' >> /etc/wsl.conf",
+                ],
+                timeout=30,
+            )
+            # Restart only this distro so systemd can start. Never wsl --shutdown.
+            self.run_wsl(["wsl.exe", "-t", distro], timeout=30)
+        except RuntimeError as exc:
+            return self._windows_install_error(str(exc))
+        self.data.mkdir(parents=True, exist_ok=True)
+        script_path = self.data / WINDOWS_ENGINE_SCRIPT_NAME
+        script_path.write_bytes(windows_engine_install_script().encode("utf-8"))
+        try:
+            os.chmod(script_path, 0o700)
+        except OSError:
+            pass
+        argv = ["wsl.exe", "-d", distro, "-u", "root", "-e", "/bin/bash", windows_to_wsl_path(script_path)]
+        payload = self._windows_install_stream(
+            argv,
+            DOCKER_ENGINE_INSTALL_TIMEOUT,
+            (
+                f"Docker Engine is installed in the {distro} WSL distro. "
+                "Open a new terminal there before using docker. "
+                "Salad's distro was not changed. Docker Desktop was not removed."
+            ),
+            progress=progress,
+        )
+        if not payload.get("ok"):
+            return payload
+        user = self._wsl_default_user(distro)
+        if user:
+            try:
+                self.run_wsl(
+                    ["wsl.exe", "-d", distro, "-u", "root", "-e", "usermod", "-aG", "docker", user],
+                    timeout=30,
+                )
+            except RuntimeError:
+                payload["notice"] = (
+                    f"{payload.get('notice', '')} Hog could not add {user} to the docker group. "
+                    "Use Add me to the docker group."
+                ).strip()
+        return payload
+
+    def _install_docker_desktop_windows(self, progress=None):
+        desktop = self.desktop_status()
+        if desktop.get("ok"):
+            payload = self.engine_status()
+            payload["notice"] = "Docker Desktop is already running."
+            payload["dockerInstallLog"] = ""
+            return payload
+        if desktop.get("available"):
+            payload = self.engine_status()
+            payload["notice"] = "Docker Desktop is already installed. Press Start Docker to open it."
+            payload["dockerInstallLog"] = ""
+            return payload
+        dest = self.data / WINDOWS_DESKTOP_INSTALLER_NAME
+
+        def emit_download(text):
+            if not progress:
+                return
+            try:
+                progress({
+                    "docker": False,
+                    "dockerInstallLive": True,
+                    "dockerInstallLog": text or "",
+                    "dockerPlatform": "windows",
+                })
+            except Exception:
+                return
+
+        try:
+            self._download_windows_desktop_installer(dest, on_text=emit_download)
+        except Exception as exc:
+            return self._windows_install_error(f"Could not download Docker Desktop. {exc}")
+        argv = [str(dest), *windows_desktop_install_args()]
+        payload = self._windows_install_stream(
+            argv,
+            DOCKER_DESKTOP_INSTALL_TIMEOUT,
+            (
+                "Docker Desktop is installed for this Windows user. Press Start Docker to open it. "
+                "It uses the WSL 2 backend, which can use an NVIDIA GPU. "
+                "Hog did not attach it to Salad's WSL distro and did not restart the PC."
+            ),
+            progress=progress,
+        )
+        try:
+            self._scrub_windows_docker_integration()
+        except Exception:
+            pass
+        return payload
+
+    def _wsl_user_in_docker(self, distro, user):
+        if not wsl_distro_allowed(distro) or not WSL_USER_RE.fullmatch(user or ""):
+            return False
+        try:
+            result = self.run_wsl(
+                ["wsl.exe", "-d", distro, "-u", "root", "-e", "getent", "group", "docker"],
+                timeout=15,
+            )
+        except (RuntimeError, OSError):
+            return False
+        if result.returncode != 0:
+            return False
+        lines = [line.strip() for line in (result.stdout or "").splitlines() if line.strip()]
+        if not lines or ":" not in lines[-1]:
+            return False
+        members = [part.strip() for part in lines[-1].split(":")[-1].split(",") if part.strip()]
+        return user in members
+
+    def _install_docker_group_windows(self, progress=None):
+        distro = self.windows_engine_distro_name()
+        if not wsl_distro_allowed(distro):
+            return self._windows_install_error(
+                "Install Docker Engine first. Hog will not change Salad's distro."
+            )
+        probe = self._windows_engine_probe()
+        if not probe.get("installed"):
+            return self._windows_install_error(
+                "Install Docker Engine first. That install also adds this account to the docker group."
+            )
+        user = self._wsl_default_user(distro)
+        if not user:
+            return self._windows_install_error(
+                f"Hog could not find the Linux account in {distro}. Salad's distro was not changed."
+            )
+        if self._wsl_user_in_docker(distro, user):
+            payload = self.engine_status()
+            payload["notice"] = (
+                f"This account is already in the docker group in {distro}. "
+                "Open a new terminal there so this login can use Docker Engine."
+            )
+            payload["dockerInstallLog"] = ""
+            return payload
+        return self._windows_install_stream(
+            ["wsl.exe", "-d", distro, "-u", "root", "-e", "usermod", "-aG", "docker", user],
+            DOCKER_GROUP_TIMEOUT,
+            (
+                f"This account is in the docker group in the {distro} WSL distro. "
+                "Open a new terminal there so this login can use Docker Engine."
+            ),
+            progress=progress,
+        )
+
+    def _windows_docker_install_fields(self):
+        try:
+            engine = self.engine_runtime_status()
+        except Exception:
+            engine = {}
+        try:
+            desktop = self.desktop_status()
+        except Exception:
+            desktop = {}
+        distro = str(engine.get("distro") or "") or self.windows_engine_distro_name()
+        engine_installed = bool(engine.get("available") or engine.get("ok"))
+        desktop_installed = bool(desktop.get("available") or desktop.get("ok"))
+        needs_group = bool(
+            engine.get("available")
+            and not engine.get("ok")
+            and not engine.get("permission", True)
+        )
+        fields = windows_docker_copy(distro)
+        fields["dockerEngineCanInstall"] = bool(wsl_distro_allowed(distro)) and not engine_installed
+        fields["dockerDesktopCanInstall"] = not desktop_installed
+        fields["dockerGroupCanJoin"] = bool(wsl_distro_allowed(distro)) and needs_group
+        return fields
+
     def desktop_status(self):
+        if self._is_windows():
+            return self._windows_desktop_status()
         status = {
             "id": RUNTIME_DESKTOP,
             "label": "Docker Desktop",
@@ -2557,6 +3395,8 @@ class Guard:
         return status
 
     def engine_runtime_status(self):
+        if self._is_windows():
+            return self._windows_engine_runtime_status()
         engine = self._native_engine_status()
         status = {
             "id": RUNTIME_ENGINE,
@@ -2695,6 +3535,8 @@ class Guard:
         return bool(shutil.which("nvidia-ctk"))
 
     def _native_engine_status(self):
+        if self._is_windows():
+            return self._windows_engine_probe()
         sock = self.engine_sock()
         desktop = self.desktop_sock()
         status = {
@@ -2749,7 +3591,14 @@ class Guard:
             engine_detail = "Native Docker Engine is installed and running (separate from Docker Desktop)."
             engine_commands = []
         elif engine.get("installed") and not in_group:
-            if account_in_group("docker"):
+            if self._is_windows():
+                distro = engine.get("distro") or "that WSL distro"
+                engine_detail = (
+                    f"Docker Engine is installed in {distro}. Add this account to the docker group there, "
+                    "then open a new terminal."
+                )
+                engine_commands = []
+            elif account_in_group("docker"):
                 engine_detail = (
                     "Docker Engine is installed and this account is in the docker group. "
                     "Log out and back in so this login can use it."
@@ -2762,8 +3611,26 @@ class Guard:
                 )
                 engine_commands = docker_group_commands()
         elif engine.get("installed"):
-            engine_detail = "Docker Engine is installed but not running, or it is Docker Desktop's socket rather than docker-ce."
-            engine_commands = ["sudo systemctl enable --now docker"]
+            if self._is_windows():
+                distro = engine.get("distro") or "the WSL distro"
+                engine_detail = f"Docker Engine is installed in {distro} but it is not running."
+                engine_commands = []
+            else:
+                engine_detail = "Docker Engine is installed but not running, or it is Docker Desktop's socket rather than docker-ce."
+                engine_commands = ["sudo systemctl enable --now docker"]
+        elif self._is_windows():
+            distro = engine.get("distro") or ""
+            if distro:
+                engine_detail = (
+                    f"Install Docker Engine (docker-ce) in the {distro} WSL distro. "
+                    "Salad's distro is not used."
+                )
+            else:
+                engine_detail = (
+                    "Install an Ubuntu or Debian WSL distro first. "
+                    "Hog will not install Docker Engine into Salad's distro."
+                )
+            engine_commands = []
         else:
             engine_detail = "Install Docker Engine (docker-ce) next to Docker Desktop, then add this user to the docker group and log out and back in."
             engine_commands = docker_engine_install_commands()
@@ -2839,6 +3706,8 @@ class Guard:
         return path or (PREVIEW_LIBEXEC / DOCKER_GROUP_HELPER_NAME)
 
     def docker_install_fields(self):
+        if self._is_windows():
+            return self._windows_docker_install_fields()
         try:
             engine = self.engine_runtime_status()
         except Exception:
@@ -2999,6 +3868,8 @@ class Guard:
         return payload
 
     def install_docker_group(self, progress=None):
+        if self._is_windows():
+            return self._install_docker_group_windows(progress=progress)
         if account_in_group("docker"):
             payload = self.engine_status()
             payload["notice"] = (
@@ -3023,6 +3894,8 @@ class Guard:
         )
 
     def install_docker_engine(self, progress=None):
+        if self._is_windows():
+            return self._install_docker_engine_windows(progress=progress)
         if self.engine_runtime_status().get("ok"):
             payload = self.engine_status()
             payload["notice"] = "Docker Engine is already installed and running."
@@ -3040,6 +3913,8 @@ class Guard:
         )
 
     def install_docker_desktop(self, progress=None):
+        if self._is_windows():
+            return self._install_docker_desktop_windows(progress=progress)
         if self.desktop_status().get("ok"):
             payload = self.engine_status()
             payload["notice"] = "Docker Desktop is already running."
@@ -3674,7 +4549,7 @@ class Guard:
             time.sleep(pause)
         return {
             "ok": False,
-            "error": "Docker Desktop is starting. Try Ubuntu again in a moment.",
+            "error": "Docker Desktop is starting. Try again in a moment." if self._is_windows() else "Docker Desktop is starting. Try Ubuntu again in a moment.",
             "docker": False,
             "items": self._offline_items(),
         }

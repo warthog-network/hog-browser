@@ -13,7 +13,7 @@ function stripEthersCommunityCredentials() {
   return {
     name: "strip-ethers-community-credentials",
     setup(build) {
-      build.onLoad({ filter: /node_modules\/ethers\/lib\.esm\/providers\/provider-(?:ankr|alchemy|blockscout|infura|pocket)\.js$/ }, async (args) => {
+      build.onLoad({ filter: /node_modules[\\/]ethers[\\/]lib\.esm[\\/]providers[\\/]provider-(?:ankr|alchemy|blockscout|infura|pocket)\.js$/ }, async (args) => {
         const contents = (await readFile(args.path, "utf8")).replace(
           /const (defaultApiKey|defaultProjectId|defaultApplicationId) = "(?:[^"\\]|\\.)*";/g,
           'const $1 = "";',
