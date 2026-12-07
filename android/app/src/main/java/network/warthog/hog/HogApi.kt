@@ -46,9 +46,16 @@ class HogApi(private val store: TokenStore) {
     /** A connection to an authenticated route. Throws if this phone is not paired. */
     fun open(method: String, route: String, timeoutMs: Int = 15_000): HttpURLConnection {
         val token = store.token() ?: throw IOException("not paired")
-        val host = current()
-        Tailnet.problem(host, store.port)?.let { throw IOException(it) }
-        val conn = url(host, store.port, route).openConnection() as HttpURLConnection
+        return openPinned(method, route, current(), store.port, token, timeoutMs)
+    }
+
+    /**
+     * Same as [open], but the computer is fixed by the caller.
+     * An upload started on one hog keeps using that hog after the phone switches.
+     */
+    fun openPinned(method: String, route: String, host: String, port: Int, token: String, timeoutMs: Int = 15_000): HttpURLConnection {
+        Tailnet.problem(host, port)?.let { throw IOException(it) }
+        val conn = url(host, port, route).openConnection() as HttpURLConnection
         conn.requestMethod = method
         conn.connectTimeout = 10_000
         conn.readTimeout = timeoutMs
@@ -68,7 +75,13 @@ class HogApi(private val store: TokenStore) {
 
     /** POST JSON to a route that changes something. */
     fun postJson(route: String, body: String): Resp {
-        val conn = open("POST", route, timeoutMs = 120_000)
+        val token = store.token() ?: throw IOException("not paired")
+        return postPinned(route, body, current(), store.port, token)
+    }
+
+    /** POST JSON to the computer captured when a long call, such as an upload, started. */
+    fun postPinned(route: String, body: String, host: String, port: Int, token: String): Resp {
+        val conn = openPinned("POST", route, host, port, token, timeoutMs = 120_000)
         conn.doOutput = true
         conn.setRequestProperty("Content-Type", "application/json")
         conn.setRequestProperty("x-hog-files", "1")

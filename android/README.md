@@ -4,6 +4,10 @@ A small companion app for hog over Tailscale: container status and
 start/stop/restart, Jellyfin, mining stats, start/stop of this computer's
 BzMiner (`start_warthog.sh`), and Files. One phone pairs up to 8 computers.
 Tap the hog name at the top to switch which computer start and stop talk to.
+Switching computers clears the previous computer's folders, mining numbers,
+and services off the screen before the next one loads.
+In Files, Back and Forward move through the folders you opened. Open a file
+to zoom a picture, and to move back and forward through the files in that folder.
 On Mining, one hog can be marked as the node. Start on the other computers
 writes that node's stratum address into the chosen `start_warthog.sh`.
 BzMiner 100.81 keeps the address on the live `./bzminer -p` line. Older

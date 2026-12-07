@@ -58,14 +58,19 @@
       <div id="home-tailscale"></div>
       <div id="home-sync" class="card"></div>
       <div id="home-mining" class="card"></div>
-      <div id="home-earn" class="card"></div>
       <div id="home-services" class="cards"></div>
     </section>
 
     <section id="tab-mining" class="tab" data-tab="mining" hidden>
-      <div class="tab-head"><h2>Mining</h2><button class="ghost" data-refresh="mining" type="button">Refresh</button></div>
+      <div class="tab-head">
+        <h2>Mining</h2>
+        <div class="head-actions">
+          <button id="mining-files" class="ghost" type="button">Start files</button>
+          <button class="ghost" data-refresh="mining" type="button">Refresh</button>
+        </div>
+      </div>
+      <div id="mining-stats"></div>
       <div id="mining-node" class="card"></div>
-      <p id="mining-earn" class="note"></p>
       <div id="mining-workers" class="cards"></div>
     </section>
 
@@ -94,6 +99,10 @@
       </div>
       <div id="files-roots" class="chips"></div>
       <form id="files-search-form" class="search"><input id="files-search" type="search" placeholder="Search this folder" autocomplete="off"></form>
+      <div class="files-nav">
+        <button id="files-back" class="ghost" type="button" disabled>Back</button>
+        <button id="files-forward" class="ghost" type="button" disabled>Forward</button>
+      </div>
       <nav id="files-crumbs" class="crumbs"></nav>
       <div id="files-uploads" class="uploads" hidden></div>
       <ul id="files-list" class="files"></ul>
@@ -124,6 +133,18 @@
     <div class="sheet-body" role="dialog" aria-modal="true">
       <div id="sheet-content"></div>
     </div>
+  </div>
+  <div id="viewer" class="viewer" hidden>
+    <div class="viewer-bar">
+      <button id="viewer-back" class="ghost" type="button">Back</button>
+      <button id="viewer-forward" class="ghost" type="button">Forward</button>
+      <p id="viewer-name" class="viewer-name"></p>
+      <button id="viewer-out" class="ghost" type="button" aria-label="Zoom out">−</button>
+      <button id="viewer-in" class="ghost" type="button" aria-label="Zoom in">+</button>
+      <button id="viewer-more" class="ghost" type="button">More</button>
+      <button id="viewer-close" class="ghost" type="button">Close</button>
+    </div>
+    <div id="viewer-stage" class="viewer-stage"></div>
   </div>
   <div id="toast" class="toast" role="status" hidden></div>
 

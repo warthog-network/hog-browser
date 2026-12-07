@@ -410,6 +410,10 @@ class MainActivity : Activity() {
     private fun q(vararg pairs: Pair<String, String>) = pairs.joinToString("&") { "${it.first}=${Uri.encode(it.second)}" }
 
     private fun uploadOne(uri: Uri, root: String, dir: String) {
+        val hogId = store.id()
+        val pinnedToken = store.token()
+        val pinnedHost = api.current()
+        val pinnedPort = store.port
         var name = "upload"
         var size = -1L
         contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { c ->
@@ -421,7 +425,11 @@ class MainActivity : Activity() {
         name = name.replace('/', '_').replace('\\', '_').ifBlank { "upload" }
         val key = ByteArray(8).also { SecureRandom().nextBytes(it) }.joinToString("") { "%02x".format(it) }
         val report = { sent: Long, total: Long, isDone: Boolean, error: String? ->
-            event(JSONObject().put("type", "upload").put("key", key).put("name", name).put("sent", sent).put("total", total).put("done", isDone).apply { if (error != null) put("error", error) })
+            event(JSONObject().put("type", "upload").put("key", key).put("name", name).put("hog", hogId).put("sent", sent).put("total", total).put("done", isDone).apply { if (error != null) put("error", error) })
+        }
+        if (pinnedToken.isNullOrEmpty()) {
+            report(0, size, false, "This phone is not paired.")
+            return
         }
         var source: File? = null
         try {
@@ -442,24 +450,24 @@ class MainActivity : Activity() {
                         if (r < 0) break
                         n += r
                     }
-                    putChunk(root, dir, name, key, offset, size, buf, n)
+                    putChunk(root, dir, name, key, offset, size, buf, n, pinnedHost, pinnedPort, pinnedToken)
                     offset += n
                     report(offset, size, offset >= size, null)
                 } while (offset < size)
             }
         } catch (e: Exception) {
             report(0, size, false, e.message ?: "Upload failed")
-            try { api.postJson("files/upload/cancel", JSONObject().put("root", root).put("dir", dir).put("rel", name).put("id", key).toString()) } catch (_: Exception) {}
+            try { api.postPinned("files/upload/cancel", JSONObject().put("root", root).put("dir", dir).put("rel", name).put("id", key).toString(), pinnedHost, pinnedPort, pinnedToken) } catch (_: Exception) {}
         } finally {
             source?.delete()
         }
     }
 
-    private fun putChunk(root: String, dir: String, name: String, id: String, offset: Long, total: Long, buf: ByteArray, n: Int) {
+    private fun putChunk(root: String, dir: String, name: String, id: String, offset: Long, total: Long, buf: ByteArray, n: Int, host: String, port: Int, token: String) {
         var attempt = 0
         while (true) {
             try {
-                val conn = api.open("PUT", "files/upload?" + q("root" to root, "dir" to dir, "rel" to name, "id" to id, "offset" to offset.toString(), "total" to total.toString()), timeoutMs = 120_000)
+                val conn = api.openPinned("PUT", "files/upload?" + q("root" to root, "dir" to dir, "rel" to name, "id" to id, "offset" to offset.toString(), "total" to total.toString()), host, port, token, timeoutMs = 120_000)
                 conn.doOutput = true
                 conn.setRequestProperty("Content-Type", "application/octet-stream")
                 conn.setRequestProperty("x-hog-files", "1")
@@ -475,7 +483,7 @@ class MainActivity : Activity() {
                 attempt += 1
                 // A dropped connection may still have landed the chunk; ask hog.
                 val landed = try {
-                    val conn = api.open("GET", "files/upload?" + q("root" to root, "dir" to dir, "rel" to name, "id" to id))
+                    val conn = api.openPinned("GET", "files/upload?" + q("root" to root, "dir" to dir, "rel" to name, "id" to id), host, port, token)
                     val resp = api.read(conn)
                     conn.disconnect()
                     JSONObject(resp.text).optLong("size", -1)

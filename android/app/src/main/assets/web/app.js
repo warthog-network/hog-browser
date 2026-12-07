@@ -12,12 +12,15 @@ const pending = new Map();
 let seq = 0;
 let current = "home";
 let timers = {};
-let files = { roots: [], root: "shares", path: "", entries: [], q: "" };
+let files = { roots: [], root: "shares", path: "", entries: [], q: "", back: [], forward: [] };
 let uploads = new Map();
 let cfgCache = { paired: false, hogs: [] };
 let scannedIp = "";
 let lastMining = null;
 let lastFetch = 0;
+let viewGen = 0;
+let machineLoading = false;
+const viewer = { items: [], index: 0, scale: 1, x: 0, y: 0, img: null, pointers: new Map(), pinch: null, moved: false, lastTap: 0 };
 
 // ---------- bridge ----------
 window.hogNative = {
@@ -47,11 +50,32 @@ function call(fn, ...args) {
   });
 }
 
+function staleError() {
+  const error = new Error("stale");
+  error.stale = true;
+  return error;
+}
+
+function isStale(error) {
+  return Boolean(error && error.stale);
+}
+
+function sameView(gen) {
+  if (gen !== viewGen) throw staleError();
+}
+
 async function apiGet(route) {
-  if (!native) return demo.get(route);
+  const gen = viewGen;
+  if (!native) {
+    const body = await demo.get(route);
+    sameView(gen);
+    return body;
+  }
   const res = await fetch(`/hog/${route}`, { cache: "no-store" });
+  sameView(gen);
   let body;
   try { body = await res.json(); } catch { body = { ok: false, error: `hog answered ${res.status}` }; }
+  sameView(gen);
   if (res.status === 401) return unpaired(body.error);
   setConn(res.status < 500 && res.status !== 0);
   if (!res.ok) throw new Error(body.error || `hog answered ${res.status}`);
@@ -59,7 +83,9 @@ async function apiGet(route) {
 }
 
 async function apiPost(route, payload) {
+  const gen = viewGen;
   const res = native ? await call((id, p, b) => native.post(id, p, b), route, JSON.stringify(payload)) : await demo.post(route, payload);
+  sameView(gen);
   if (res.status === 401) return unpaired(res.body.error);
   setConn(res.status > 0);
   if (!res.ok) throw new Error(res.body.error || "That did not work.");
@@ -132,6 +158,7 @@ function fetchedNote() {
 
 function noteFetch() {
   lastFetch = Date.now();
+  machineLoading = false;
   paintChip();
 }
 
@@ -250,6 +277,7 @@ async function submitPair() {
     if (!res.ok) throw new Error(res.body.error || `Pairing failed (${res.status || "no answer"}).`);
     $("pair-code").value = "";
     scannedIp = "";
+    resetMachineView();
     startApp();
     toast(`Paired with ${hogLabel()}.`);
   } catch (error) {
@@ -274,6 +302,9 @@ function refresh(tab) {
   const job = { home: loadHome, mining: loadMining, services: loadServices, files: loadFiles }[tab];
   if (!job) return;
   job().catch((error) => {
+    if (isStale(error)) return;
+    machineLoading = false;
+    paintChip();
     setConn(false);
     toast(error.message || "Could not reach hog.", true);
   }).finally(() => {
@@ -325,11 +356,12 @@ function phoneTailscaleCard(status) {
     }
     applyPhoneTailscale(true);
   };
+  const calm = Boolean(status.tailscale);
   return el("article", { class: "card phone-ts" },
     el("div", { class: "ct-head" },
       el("span", { class: "ct-name", text: "Tailscale on this phone" }),
       el("span", { class: `badge ${on ? "running" : missing ? "missing" : ""}`, text: badge })),
-    el("p", { class: "note", text: status.detail || "" }),
+    calm ? null : el("p", { class: "note", text: status.detail || "" }),
     el("div", { class: "ct-actions" },
       el("button", { class: on ? "danger" : "primary", type: "button", text: missing ? "Install Tailscale" : on ? "Turn off" : "Turn on", onclick: turn }),
       missing ? null : el("button", { class: "ghost", type: "button", text: "Open Tailscale", onclick: () => {
@@ -412,6 +444,7 @@ function paintContainers(data) {
         paintContainers(next);
         toast(next.ok ? `${item.name}: ${action} done` : next.error || "Docker refused.", !next.ok);
       } catch (error) {
+        if (isStale(error)) return;
         toast(error.message, true);
         event.target.disabled = false;
       }
@@ -520,17 +553,28 @@ async function nodeAct(which) {
     toast(next.ok ? (which === "stop" ? `Stopping the node on ${where}.` : `Starting the node on ${where}.`) : (next.error || "That did not work."), !next.ok);
     if (next.ok) setTimeout(() => { if (!$("app-view").hidden) refresh(current); }, 2000);
   } catch (error) {
+    if (isStale(error)) return;
     nodePending = "";
     toast(error.message, true);
     loadMining().catch(() => {});
   }
 }
 
+function miningStats(m) {
+  return el("div", { class: "stats" },
+    stat("Hashrate", formatHashrate(m.hashrate), "gold"),
+    stat("Shares", m.shares),
+    stat("Blocks", m.blocks, "gold"),
+    stat("Rejected", m.rejected),
+    stat("Stale", m.stale),
+    stat("Miners", m.miners, "blue"));
+}
+
 function paintMining(m) {
   paintChip();
   paintNode();
-  const earn = $("mining-earn");
-  if (earn) earn.textContent = `Shares ${shown(m.shares)} · Jobs ${shown(m.jobs)} · ${formatHashrate(m.hashrate)} · ${fetchedNote()}`;
+  const stats = $("mining-stats");
+  if (stats) stats.replaceChildren(miningStats(m), el("p", { class: "note", text: `Jobs ${shown(m.jobs)}` }));
   paintLaunchers(m);
   const where = hogLabel();
   const rows = Array.isArray(m.workers) ? m.workers.map((worker) => ({ ...worker })) : [];
@@ -661,6 +705,7 @@ async function launcherAct(op, item) {
     const where = hogLabel();
     toast(next.ok ? (op === "select" ? `${item.name} is the start file on ${where}.` : op === "remove" ? `Removed ${item.name}.` : "Start file saved.") : (next.error || "That did not work."), !next.ok);
   } catch (error) {
+    if (isStale(error)) return;
     toast(error.message, true);
     loadMining().catch(() => {});
   }
@@ -756,25 +801,14 @@ function paintHome() {
   const where = hogLabel();
   const mining = lastMining;
   $("home-sync").replaceChildren(
-    el("p", { class: "sheet-title", text: where }),
+    el("p", { class: "sheet-title", text: "Node" }),
     el("p", { text: syncLine(mining) }),
-    nodeActions(mining),
-    el("p", { class: "note", text: fetchedNote() }));
+    nodeActions(mining));
   const state = !mining ? "Waiting for this hog." : mining.localMiner === "running" ? `BzMiner is running on ${where}.` : mining.localMiner === "missing" ? (mining.localMinerError || `Hog could not find BzMiner on ${where}.`) : `BzMiner is off on ${where}.`;
   $("home-mining").replaceChildren(
     el("p", { class: "sheet-title", text: "Mining" }),
     el("p", { text: state }),
-    mining ? el("div", { class: "stats" },
-      stat("Hashrate", formatHashrate(mining.hashrate), "gold"),
-      stat("Shares", mining.shares),
-      stat("Jobs", mining.jobs),
-      stat("Blocks", mining.blocks, "gold"),
-      stat("Rejected", mining.rejected),
-      stat("Stale", mining.stale),
-      stat("Miners", mining.miners, "blue"),
-      stat("Luck", "—")) : null);
-  $("home-earn").replaceChildren(
-    el("p", { class: "sheet-title", text: "Earnings" }),
+    mining ? miningStats(mining) : null,
     el("p", { class: "note", text: "Today — · This week —. Hog does not keep a block log on the phone yet." }));
   const services = $("home-services");
   services.replaceChildren();
@@ -806,6 +840,7 @@ async function miningAct(action) {
     const aimed = action === "start" && payload.pool && !String(payload.pool).includes("127.0.0.1");
     toast(next.ok ? (started ? (aimed ? `BzMiner on ${where} is mining to ${payload.pool}.` : `BzMiner is running on ${where}.`) : action === "stop" ? `BzMiner is stopping on ${where}.` : "Done.") : (next.error || "That did not work."), !next.ok);
   } catch (error) {
+    if (isStale(error)) return;
     toast(error.message, true);
     loadMining().catch(() => {});
   }
@@ -816,22 +851,87 @@ function fileQuery(extra = {}) {
   return new URLSearchParams({ root: files.root, path: files.path, ...extra }).toString();
 }
 
+function onFileError(error) {
+  if (isStale(error)) return;
+  toast(error.message || "Could not open that folder.", true);
+}
+
+function paintFileNav() {
+  const back = $("files-back");
+  const forward = $("files-forward");
+  if (back) back.disabled = files.back.length === 0;
+  if (forward) forward.disabled = files.forward.length === 0;
+}
+
+function filePlace() {
+  return { root: files.root, path: files.path };
+}
+
+function navigateFiles(dest, mode = "push") {
+  const from = filePlace();
+  const to = { root: dest.root || files.root, path: dest.path == null ? files.path : dest.path };
+  if (mode === "push" && from.root === to.root && from.path === to.path) {
+    files.q = "";
+    const search = $("files-search");
+    if (search) search.value = "";
+    loadFiles().catch(onFileError);
+    return;
+  }
+  if (mode === "push") {
+    files.back.push(from);
+    if (files.back.length > 40) files.back.shift();
+    files.forward = [];
+  } else if (mode === "back") files.forward.push(from);
+  else if (mode === "forward") {
+    files.back.push(from);
+    if (files.back.length > 40) files.back.shift();
+  }
+  files.root = to.root;
+  files.path = to.path;
+  files.q = "";
+  const search = $("files-search");
+  if (search) search.value = "";
+  closeViewer();
+  paintFileNav();
+  loadFiles().catch(onFileError);
+}
+
+function fileBack() {
+  if (!files.back.length) return;
+  navigateFiles(files.back.pop(), "back");
+}
+
+function fileForward() {
+  if (!files.forward.length) return;
+  navigateFiles(files.forward.pop(), "forward");
+}
+
 async function loadFiles() {
   if (!files.roots.length) {
     const r = await apiGet("files/roots");
-    files.roots = r.roots.filter((x) => x.ok);
+    files.roots = (r.roots || []).filter((x) => x.ok);
     if (!files.roots.find((x) => x.id === files.root) && files.roots[0]) files.root = files.roots[0].id;
   }
   const data = files.q ? await apiGet(`files/search?${fileQuery({ q: files.q })}`) : await apiGet(`files/list?${fileQuery()}`);
   files.entries = data.entries || data.results || [];
+  noteFetch();
   paintFiles(data);
+}
+
+function sortedEntries() {
+  return [...files.entries].sort((a, b) => (a.type === "dir") === (b.type === "dir") ? a.name.localeCompare(b.name) : a.type === "dir" ? -1 : 1);
+}
+
+function entryRel(entry) {
+  if (typeof entry.dir === "string") return entry.dir ? `${entry.dir}/${entry.name}` : entry.name;
+  return files.path ? `${files.path}/${entry.name}` : entry.name;
 }
 
 function paintFiles(data) {
   const chips = $("files-roots");
   chips.replaceChildren(...files.roots.map((r) => el("button", {
     class: `chip${r.id === files.root ? " is-on" : ""}`, type: "button", text: r.name,
-    onclick: () => { files.root = r.id; files.path = ""; files.q = ""; $("files-search").value = ""; loadFiles().catch((e) => toast(e.message, true)); },
+    onclick: () => navigateFiles({ root: r.id, path: "" }),
   })));
   const crumbs = $("files-crumbs");
   const rootName = (files.roots.find((r) => r.id === files.root) || {}).name || files.root;
@@ -840,10 +940,10 @@ function paintFiles(data) {
   parts.forEach((p, i) => crumbs.append(el("span", { text: "/" }), el("button", { type: "button", text: p, onclick: () => openDir(parts.slice(0, i + 1).join("/")) })));
   const list = $("files-list");
   list.replaceChildren();
-  const entries = [...files.entries].sort((a, b) => (a.type === "dir") === (b.type === "dir") ? a.name.localeCompare(b.name) : a.type === "dir" ? -1 : 1);
+  const entries = sortedEntries();
   if (!entries.length) list.append(el("li", { class: "empty", text: files.q ? "Nothing matches." : "This folder is empty. Tap Upload to add files." }));
   for (const e of entries) {
-    const rel = typeof e.dir === "string" ? (e.dir ? `${e.dir}/${e.name}` : e.name) : files.path ? `${files.path}/${e.name}` : e.name;
+    const rel = entryRel(e);
     const ext = (e.name.split(".").pop() || "").slice(0, 4);
     const ico = el("span", { class: `f-ico ${e.type === "dir" ? "dir" : e.kind || ""}`, text: e.type === "dir" ? "DIR" : ext });
     if (e.kind === "image" && e.size < 15_000_000) {
@@ -852,7 +952,8 @@ function paintFiles(data) {
       ico.textContent = "";
       ico.append(img);
     }
-    list.append(el("li", { onclick: () => (e.type === "dir" ? openDir(rel) : e.kind === "video" && native ? native.play(files.root, rel, e.name) : fileSheet(e, rel)) },
+    const viewable = e.kind === "image" || e.kind === "text" || e.kind === "audio" || e.kind === "video";
+    list.append(el("li", { onclick: () => (e.type === "dir" ? openDir(rel) : viewable ? openViewer(rel) : fileSheet(e, rel)) },
       ico,
       el("div", { class: "f-main" },
         el("span", { class: "f-name", text: e.name }),
@@ -860,13 +961,109 @@ function paintFiles(data) {
       el("button", { class: "f-more", type: "button", "aria-label": "More", text: "⋯", onclick: (ev) => { ev.stopPropagation(); fileSheet(e, rel); } })));
   }
   $("files-note").textContent = data.space ? `${size(data.space.free)} free of ${size(data.space.total)}` : "";
+  paintFileNav();
 }
 
 function openDir(path) {
-  files.path = path;
-  files.q = "";
-  $("files-search").value = "";
-  loadFiles().catch((e) => toast(e.message, true));
+  navigateFiles({ root: files.root, path });
+}
+
+function openViewer(rel) {
+  const items = sortedEntries().filter((entry) => entry.type !== "dir").map((entry) => ({ ...entry, rel: entryRel(entry) }));
+  const index = items.findIndex((entry) => entry.rel === rel);
+  if (index < 0) return;
+  viewer.items = items;
+  viewer.index = index;
+  $("viewer").hidden = false;
+  showViewerItem();
+}
+
+function closeViewer() {
+  const box = $("viewer");
+  if (!box || box.hidden) {
+    viewer.items = [];
+    viewer.img = null;
+    viewer.pointers.clear();
+    viewer.pinch = null;
+    return;
+  }
+  box.hidden = true;
+  const stage = $("viewer-stage");
+  if (stage) stage.replaceChildren();
+  viewer.items = [];
+  viewer.img = null;
+  viewer.pointers.clear();
+  viewer.pinch = null;
+}
+
+function setZoom(scale, x, y) {
+  const next = Math.min(5, Math.max(1, Number(scale) || 1));
+  viewer.scale = next < 1.02 ? 1 : next;
+  if (viewer.scale === 1) {
+    viewer.x = 0;
+    viewer.y = 0;
+  } else {
+    viewer.x = x;
+    viewer.y = y;
+  }
+  if (viewer.img) viewer.img.style.transform = `translate(${viewer.x}px, ${viewer.y}px) scale(${viewer.scale})`;
+  const out = $("viewer-out");
+  const inn = $("viewer-in");
+  if (out) out.disabled = !viewer.img || viewer.scale <= 1;
+  if (inn) inn.disabled = !viewer.img || viewer.scale >= 5;
+}
+
+function stepViewer(dir) {
+  const next = viewer.index + dir;
+  if (next < 0 || next >= viewer.items.length) return;
+  viewer.index = next;
+  showViewerItem();
+}
+
+function showViewerItem() {
+  const item = viewer.items[viewer.index];
+  const stage = $("viewer-stage");
+  const name = $("viewer-name");
+  if (!item || !stage || !name) return;
+  name.textContent = item.name;
+  const back = $("viewer-back");
+  const forward = $("viewer-forward");
+  if (back) back.disabled = viewer.index <= 0;
+  if (forward) forward.disabled = viewer.index >= viewer.items.length - 1;
+  stage.replaceChildren();
+  viewer.img = null;
+  viewer.pointers.clear();
+  viewer.pinch = null;
+  setZoom(1, 0, 0);
+  const src = rawUrl(files.root, item.rel);
+  if (item.kind === "image") {
+    const img = el("img", { src, alt: item.name });
+    viewer.img = img;
+    stage.append(img);
+    setZoom(1, 0, 0);
+    return;
+  }
+  if (item.kind === "video") {
+    stage.append(el("button", { class: "play-big", type: "button", "aria-label": `Play ${item.name}`, onclick: () => { if (native) native.play(files.root, item.rel, item.name); else toast("On a phone this opens the video player."); } }, el("span", { class: "play-tri" }), el("span", { text: "Play" })));
+    return;
+  }
+  if (item.kind === "audio") {
+    stage.append(el("audio", { src, controls: true }));
+    return;
+  }
+  if (item.kind === "text") {
+    const pre = el("pre", { text: native ? "Loading…" : demo.text });
+    stage.append(pre);
+    if (native) {
+      const gen = viewGen;
+      fetch(src, { headers: { range: "bytes=0-199999" } }).then((r) => r.text()).then((t) => {
+        if (gen !== viewGen || viewer.items[viewer.index] !== item) return;
+        pre.textContent = t;
+      }).catch(() => { pre.textContent = "Could not load a preview."; });
+    }
+    return;
+  }
+  stage.append(el("p", { class: "note", text: "No preview for this kind of file. More has download and share." }));
 }
 
 function parkLaunchers() {
@@ -914,6 +1111,7 @@ async function fileChange(route, body, done) {
     if (done) toast(done);
     await loadFiles();
   } catch (error) {
+    if (isStale(error)) return;
     toast(error.message, true);
   }
 }
@@ -964,6 +1162,8 @@ function openUrl(url) {
 }
 
 function onUpload(ev) {
+  const here = config().id;
+  if (ev.hog && here && ev.hog !== here) return;
   uploads.set(ev.key, ev);
   const box = $("files-uploads");
   box.replaceChildren();
@@ -989,20 +1189,92 @@ function onUploadPaint() {
 }
 
 // ---------- hogs ----------
+function blankFiles() {
+  return { roots: [], root: "shares", path: "", entries: [], q: "", back: [], forward: [] };
+}
+
+function dropMachineData() {
+  viewGen += 1;
+  clearTimeout(timers.poll);
+  lastMining = null;
+  lastContainers = null;
+  lastFetch = 0;
+  nodePending = "";
+  nodePendingUntil = 0;
+  jellyUrl = "";
+  files = blankFiles();
+  uploads.clear();
+  closeViewer();
+  const uploadsBox = $("files-uploads");
+  if (uploadsBox) {
+    uploadsBox.replaceChildren();
+    uploadsBox.hidden = true;
+  }
+}
+
+function paintLoadingMachine() {
+  const line = `Loading ${hogLabel()}.`;
+  const sync = $("home-sync");
+  if (sync) sync.replaceChildren(el("p", { class: "sheet-title", text: "Node" }), el("p", { class: "note", text: line }));
+  const mining = $("home-mining");
+  if (mining) mining.replaceChildren(el("p", { class: "sheet-title", text: "Mining" }), el("p", { class: "note", text: line }));
+  const services = $("home-services");
+  if (services) services.replaceChildren();
+  const node = $("mining-node");
+  if (node) node.replaceChildren(el("p", { class: "note", text: line }));
+  const stats = $("mining-stats");
+  if (stats) stats.replaceChildren();
+  const workers = $("mining-workers");
+  if (workers) workers.replaceChildren();
+  const launchers = $("mining-launchers");
+  if (launchers) launchers.replaceChildren();
+  const launcherName = $("mining-launcher-name");
+  const launcherPath = $("mining-launcher-path");
+  const launcherNote = $("mining-launcher-note");
+  if (launcherName) launcherName.value = "";
+  if (launcherPath) launcherPath.value = "";
+  if (launcherNote) launcherNote.textContent = "";
+  const list = $("containers-list");
+  if (list) list.replaceChildren();
+  const containersNote = $("containers-note");
+  if (containersNote) containersNote.textContent = "";
+  const jellyState = $("jelly-state");
+  const jellyUrlEl = $("jelly-url");
+  if (jellyState) jellyState.textContent = line;
+  if (jellyUrlEl) jellyUrlEl.textContent = "";
+  const jellyApp = $("jelly-app");
+  const jellyBrowser = $("jelly-browser");
+  if (jellyApp) jellyApp.disabled = true;
+  if (jellyBrowser) jellyBrowser.disabled = true;
+  const roots = $("files-roots");
+  if (roots) roots.replaceChildren();
+  const crumbs = $("files-crumbs");
+  if (crumbs) crumbs.replaceChildren();
+  const filesList = $("files-list");
+  if (filesList) filesList.replaceChildren(el("li", { class: "empty", text: line }));
+  const filesNote = $("files-note");
+  if (filesNote) filesNote.textContent = "";
+  const search = $("files-search");
+  if (search) search.value = "";
+  paintFileNav();
+}
+
+function resetMachineView() {
+  dropMachineData();
+  machineLoading = true;
+  closeSheet();
+  paintChip();
+  paintLoadingMachine();
+}
+
 function switchHog(id) {
   const cfg = config();
   if (!id || id === cfg.id) { closeSheet(); return; }
   if (native) native.select(id);
   else demo.select(id);
-  files.path = "";
-  files.q = "";
-  files.entries = [];
-  uploads.clear();
-  const search = $("files-search");
-  if (search) search.value = "";
-  closeSheet();
+  resetMachineView();
   startApp();
-  toast(`Using ${hogLabel()}.`);
+  toast(`Showing ${hogLabel()}.`);
 }
 
 function forgetCurrent() {
@@ -1012,11 +1284,11 @@ function forgetCurrent() {
     else demo.forget();
     const cfg = config();
     if (cfg.paired) {
-      files.path = "";
-      files.q = "";
-      files.entries = [];
+      resetMachineView();
       startApp();
     } else {
+      dropMachineData();
+      machineLoading = false;
       showPair("");
     }
     toast(`Forgot ${name}.`);
@@ -1108,7 +1380,7 @@ function paintChip() {
   const count = (cfg.hogs || []).length;
   nameEl.textContent = name;
   const rate = lastMining ? formatHashrate(lastMining.hashrate) : "—";
-  metaEl.textContent = cfg.paired ? `${rigText} · ${rate} · ${age}` : "Tap to pair a computer";
+  metaEl.textContent = !cfg.paired ? "Tap to pair a computer" : machineLoading ? "Loading this computer." : `${rigText} · ${rate} · ${age}`;
   chip.setAttribute("aria-label", count > 1
     ? `${name}. Switch machine. ${count} computers. ${rigText}. Hashrate ${rate}. ${age}.`
     : `${name}. Machines. ${rigText}. Hashrate ${rate}. ${age}.`);
@@ -1129,9 +1401,63 @@ function wire() {
   $("sheet").addEventListener("click", (ev) => { if (ev.target.matches("[data-close]")) closeSheet(); });
   $("jelly-app").addEventListener("click", () => { if (native) native.openJellyfin(jellyUrl); else openUrl(jellyUrl); });
   $("jelly-browser").addEventListener("click", () => openUrl(jellyUrl));
-  $("files-upload").addEventListener("click", () => (native ? native.upload(files.root, files.path) : onUpload({ key: "demo", name: "IMG_2041.jpg", sent: 6_291_456, total: 9_437_184 })));
+  $("files-upload").addEventListener("click", () => (native ? native.upload(files.root, files.path) : onUpload({ key: "demo", name: "IMG_2041.jpg", sent: 6_291_456, total: 9_437_184, hog: config().id })));
   $("files-mkdir").addEventListener("click", () => promptSheet("New folder", "New folder", "Create", (name) => fileChange("mkdir", { root: files.root, path: files.path, name }, "Folder made.")));
-  $("files-search-form").addEventListener("submit", (ev) => { ev.preventDefault(); files.q = $("files-search").value.trim(); loadFiles().catch((e) => toast(e.message, true)); });
+  $("files-search-form").addEventListener("submit", (ev) => { ev.preventDefault(); files.q = $("files-search").value.trim(); loadFiles().catch(onFileError); });
+  $("files-back").addEventListener("click", fileBack);
+  $("files-forward").addEventListener("click", fileForward);
+  $("mining-files").addEventListener("click", hogDetail);
+  $("viewer-back").addEventListener("click", () => stepViewer(-1));
+  $("viewer-forward").addEventListener("click", () => stepViewer(1));
+  $("viewer-in").addEventListener("click", () => setZoom(viewer.scale * 1.4, viewer.x, viewer.y));
+  $("viewer-out").addEventListener("click", () => setZoom(viewer.scale / 1.4, viewer.x, viewer.y));
+  $("viewer-close").addEventListener("click", closeViewer);
+  $("viewer-more").addEventListener("click", () => {
+    const item = viewer.items[viewer.index];
+    if (item) fileSheet(item, item.rel);
+  });
+  const stage = $("viewer-stage");
+  stage.addEventListener("pointerdown", (ev) => {
+    if (!viewer.img) return;
+    try { stage.setPointerCapture(ev.pointerId); } catch { /* a pointer the page synthesized cannot be captured */ }
+    viewer.pointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+    viewer.moved = false;
+    if (viewer.pointers.size === 2) {
+      const pts = [...viewer.pointers.values()];
+      viewer.pinch = { dist: Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y) || 1, scale: viewer.scale };
+    }
+  });
+  stage.addEventListener("pointermove", (ev) => {
+    const prev = viewer.pointers.get(ev.pointerId);
+    if (!prev || !viewer.img) return;
+    const dx = ev.clientX - prev.x;
+    const dy = ev.clientY - prev.y;
+    if (Math.hypot(dx, dy) > 4) viewer.moved = true;
+    prev.x = ev.clientX;
+    prev.y = ev.clientY;
+    if (viewer.pointers.size >= 2 && viewer.pinch) {
+      const pts = [...viewer.pointers.values()];
+      const dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y) || 1;
+      setZoom(viewer.pinch.scale * (dist / viewer.pinch.dist), viewer.x, viewer.y);
+      ev.preventDefault();
+    } else if (viewer.scale > 1) {
+      setZoom(viewer.scale, viewer.x + dx, viewer.y + dy);
+      ev.preventDefault();
+    }
+  }, { passive: false });
+  const endPointer = (ev) => {
+    const had = viewer.pointers.has(ev.pointerId);
+    viewer.pointers.delete(ev.pointerId);
+    if (viewer.pointers.size < 2) viewer.pinch = null;
+    if (!had || viewer.pointers.size > 0 || !viewer.img || viewer.moved) return;
+    const now = Date.now();
+    if (now - viewer.lastTap < 280) {
+      setZoom(viewer.scale > 1 ? 1 : 2.5, 0, 0);
+      viewer.lastTap = 0;
+    } else viewer.lastTap = now;
+  };
+  stage.addEventListener("pointerup", endPointer);
+  stage.addEventListener("pointercancel", endPointer);
   $("mining-launcher-add").addEventListener("submit", (ev) => { ev.preventDefault(); launcherAct("add"); });
   document.addEventListener("visibilitychange", () => { if (!document.hidden && !$("app-view").hidden) refresh(current); });
 }
@@ -1160,17 +1486,49 @@ const demo = (() => {
   miners.a = "running";
   miners.b = "stopped";
   const now = Date.now();
-  const entries = {
-    "": [
-      { name: "Movies", type: "dir", mtime: now - 864e5 * 3 },
-      { name: "Music", type: "dir", mtime: now - 864e5 * 9 },
-      { name: "Photos", type: "dir", mtime: now - 36e5 * 5 },
-      { name: "warthog-notes.md", type: "file", kind: "text", size: 4821, mtime: now - 36e5 * 30 },
-      { name: "sunset-rig.jpg", type: "file", kind: "image", size: 2_811_904, mtime: now - 36e5 * 2 },
-      { name: "hog-0.1.31.deb", type: "file", kind: "archive", size: 48_211_002, mtime: now - 36e5 * 6 },
-      { name: "clip.mp4", type: "file", kind: "video", size: 182_002_211, mtime: now - 864e5 },
-    ],
+  const libraries = {
+    a: {
+      roots: [{ id: "shares", name: "hog-shares", ok: true }, { id: "a1b2c3d4", name: "Media drive", ok: true }],
+      trees: {
+        shares: {
+          "": [
+            { name: "Movies", type: "dir", mtime: now - 864e5 * 3 },
+            { name: "Music", type: "dir", mtime: now - 864e5 * 9 },
+            { name: "Photos", type: "dir", mtime: now - 36e5 * 5 },
+            { name: "warthog-notes.md", type: "file", kind: "text", size: 4821, mtime: now - 36e5 * 30 },
+            { name: "sunset-rig.jpg", type: "file", kind: "image", size: 2_811_904, mtime: now - 36e5 * 2 },
+            { name: "hog-0.1.31.deb", type: "file", kind: "archive", size: 48_211_002, mtime: now - 36e5 * 6 },
+            { name: "clip.mp4", type: "file", kind: "video", size: 182_002_211, mtime: now - 864e5 },
+          ],
+          Photos: [
+            { name: "dawn.jpg", type: "file", kind: "image", size: 1_200_000, mtime: now - 36e5 },
+            { name: "night.jpg", type: "file", kind: "image", size: 980_000, mtime: now - 72e5 },
+          ],
+        },
+        a1b2c3d4: {
+          "": [{ name: "Concerts", type: "dir", mtime: now - 864e5 }],
+        },
+      },
+    },
+    b: {
+      roots: [{ id: "backups", name: "Backups", ok: true }],
+      trees: {
+        backups: {
+          "": [
+            { name: "Invoices", type: "dir", mtime: now - 864e5 * 2 },
+            { name: "scan-a.jpg", type: "file", kind: "image", size: 640_000, mtime: now - 36e5 * 4 },
+            { name: "scan-b.jpg", type: "file", kind: "image", size: 710_000, mtime: now - 36e5 * 3 },
+            { name: "notes.txt", type: "file", kind: "text", size: 220, mtime: now - 36e5 },
+          ],
+          Invoices: [
+            { name: "march.txt", type: "file", kind: "text", size: 80, mtime: now - 864e5 },
+          ],
+        },
+      },
+    },
   };
+  const library = () => libraries[currentId] || libraries.a;
+  const slow = Number(params.get("slow") || 30);
   return {
     text: "# Warthog notes\n\n- solo mining on mainnet via hog\n- Jellyfin over tailnet\n",
     config: () => {
@@ -1228,9 +1586,14 @@ const demo = (() => {
     },
     raw: () => "hog-logo.svg",
     async get(route) {
-      await new Promise((r) => setTimeout(r, 30));
+      await new Promise((r) => setTimeout(r, slow));
       setConn(true);
       if (route === "containers") {
+        if (currentId === "b") {
+          return { ok: true, docker: true, jellyfinUrl: "", items: [
+            { name: "tailscale", state: "running", image: "tailscale/tailscale:latest", runtime: "engine", links: [] },
+          ] };
+        }
         return { ok: true, docker: true, jellyfinUrl: "http://100.119.132.89:8096", items: [
           { name: "jellyfin", state: "running", image: "jellyfin/jellyfin:latest", runtime: "engine", links: [{ kind: "tailnet", label: "Tailnet", url: "http://hog.tail314642.ts.net:8096", port: 8096 }, { kind: "tailnet", label: "Tailnet IP", url: "http://100.119.132.89:8096", port: 8096 }] },
           { name: "tailscale", state: "running", image: "tailscale/tailscale:latest", runtime: "engine", links: [] },
@@ -1242,13 +1605,19 @@ const demo = (() => {
         const demoMiner = miners[currentId] || "stopped";
         const demoNode = nodes[currentId] || { running: false, synced: false, head: 0 };
         const demoIp = currentId === "b" ? "100.72.197.80" : "100.119.132.89";
-        return { ok: true, enabled: true, network: "mainnet", networkLabel: "Mainnet", nodeTabConnected: true, nodeRunning: demoNode.running, nodeSynced: demoNode.synced, nodeHead: demoNode.head, stratumListening: true, synced: demoNode.synced, height: demoNode.head, nodeHeight: demoNode.head, tipHeight: demoNode.head, jobs: 1822, shares: 92, blocks: 61, rejected: 7, stale: 24, pending: 0, miners: 2, hashrate: 431645550, bzWorker: "hog-mainnet", bzPowerW: 192.6, devices: [{ name: "GPU", hashrate: 407285361, tempC: 62, powerW: 82.5 }, { name: "CPU", hashrate: 24360189, tempC: 90.2, powerW: 110.1 }], lastError: "", localMiner: demoMiner, localMinerError: "", tailnetAddress: demoIp, stratumPort: 3456, launcherPinned: false, launcherNote: "", launchers: demoLaunchers.map((item) => ({ ...item })), workers: [
+        const other = currentId === "b";
+        return { ok: true, enabled: true, network: "mainnet", networkLabel: "Mainnet", nodeTabConnected: true, nodeRunning: demoNode.running, nodeSynced: demoNode.synced, nodeHead: demoNode.head, stratumListening: true, synced: demoNode.synced, height: demoNode.head, nodeHeight: demoNode.head, tipHeight: demoNode.head, jobs: other ? 14 : 1822, shares: other ? 3 : 92, blocks: other ? 1 : 61, rejected: other ? 0 : 7, stale: other ? 0 : 24, pending: 0, miners: other ? 1 : 2, hashrate: other ? 12500000 : 431645550, bzWorker: other ? "hog-1" : "hog-mainnet", bzPowerW: other ? 40 : 192.6, devices: other ? [] : [{ name: "GPU", hashrate: 407285361, tempC: 62, powerW: 82.5 }, { name: "CPU", hashrate: 24360189, tempC: 90.2, powerW: 110.1 }], lastError: "", localMiner: demoMiner, localMinerError: "", tailnetAddress: demoIp, stratumPort: 3456, launcherPinned: false, launcherNote: "", launchers: demoLaunchers.map((item) => ({ ...item })), workers: other ? [
+          { worker: "hog-1", remote: false, connected: demoMiner === "running" ? 1 : 0, shares: 3, blocks: 1, rejected: 0, stale: 0, lastShareAt: now - 8e5 },
+        ] : [
           { worker: "hog-mainnet", remote: false, connected: 1, shares: 80, blocks: 55, rejected: 6, stale: 2, lastShareAt: now - 42e3 },
           { worker: "rig2-mainnet", remote: true, connected: 1, shares: 12, blocks: 6, rejected: 1, stale: 1, lastShareAt: now - 6e5 },
         ] };
       }
-      if (route === "files/roots") return { ok: true, roots: [{ id: "shares", name: "hog-shares", ok: true }, { id: "a1b2c3d4", name: "Media drive", ok: true }] };
-      if (route.startsWith("files/")) return { ok: true, entries: entries[files.path] || [], space: { free: 812e9, total: 1.8e12 } };
+      if (route === "files/roots") return { ok: true, roots: library().roots };
+      if (route.startsWith("files/")) {
+        const tree = library().trees[files.root] || {};
+        return { ok: true, entries: tree[files.path] || [], space: { free: 812e9, total: 1.8e12 } };
+      }
       return { ok: true };
     },
     async post(route, body) {
@@ -1288,7 +1657,9 @@ const demo = (() => {
 // Android back button: close a sheet, go up a folder, then back to Home.
 window.hogBack = () => {
   if (!$("sheet").hidden) { closeSheet(); return true; }
+  if (!$("viewer").hidden) { closeViewer(); return true; }
   if ($("app-view").hidden) return false;
+  if (current === "files" && files.back.length) { fileBack(); return true; }
   if (current === "files" && files.path) { openDir(files.path.includes("/") ? files.path.slice(0, files.path.lastIndexOf("/")) : ""); return true; }
   if (current !== "home") { go("home"); return true; }
   return false;
