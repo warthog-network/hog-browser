@@ -15,6 +15,7 @@
     <img class="pair-logo" src="hog-logo.svg" alt="">
     <h1>HOG</h1>
     <p class="sub">Your home server, from your phone. Works over Tailscale.</p>
+    <div id="pair-tailscale"></div>
     <ol class="steps">
       <li>On the computer: hog → Settings → Tailscale → <b>Phone app</b> → Turn on → <b>Pair a phone</b>.</li>
       <li>Here: tap <b>Scan QR</b>, or type the address and code hog shows. Pair each computer you want to control.</li>
@@ -54,6 +55,7 @@
 
     <section id="tab-home" class="tab" data-tab="home">
       <div class="tab-head"><h2>Home</h2><button class="ghost" data-refresh="home" type="button">Refresh</button></div>
+      <div id="home-tailscale"></div>
       <div id="home-sync" class="card"></div>
       <div id="home-mining" class="card"></div>
       <div id="home-earn" class="card"></div>
@@ -69,6 +71,7 @@
 
     <section id="tab-services" class="tab" data-tab="services" hidden>
       <div class="tab-head"><h2>Services</h2><button class="ghost" data-refresh="services" type="button">Refresh</button></div>
+      <div id="phone-tailscale"></div>
       <div class="card jelly">
         <div class="jelly-mark" aria-hidden="true"></div>
         <p id="jelly-state" class="big-state">Checking…</p>

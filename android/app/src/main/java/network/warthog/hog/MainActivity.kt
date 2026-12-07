@@ -29,7 +29,9 @@ import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.security.SecureRandom
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 class MainActivity : Activity() {
     private lateinit var web: WebView
@@ -159,6 +161,25 @@ class MainActivity : Activity() {
     }
 
     private fun js(script: String) = main.post { if (!isDestroyed) web.evaluateJavascript(script, null) }
+
+    /** JavascriptInterface calls run off the main thread. Activity starts must not. */
+    private fun onMain(block: () -> String): String {
+        if (Looper.myLooper() == Looper.getMainLooper()) return block()
+        val box = arrayOfNulls<String>(1)
+        val latch = CountDownLatch(1)
+        main.post {
+            box[0] = try {
+                block()
+            } catch (_: Exception) {
+                JSONObject().put("ok", false).put("error", "Android blocked that.").toString()
+            }
+            latch.countDown()
+        }
+        if (!latch.await(3, TimeUnit.SECONDS)) {
+            return JSONObject().put("ok", false).put("error", "The phone did not answer.").toString()
+        }
+        return box[0] ?: JSONObject().put("ok", false).put("error", "The phone did not answer.").toString()
+    }
 
     private fun done(id: Int, status: Int, text: String) =
         js("window.hogNative.done($id, ${status in 200..299}, $status, ${JSONObject.quote(text)})")
@@ -328,6 +349,18 @@ class MainActivity : Activity() {
 
         @JavascriptInterface
         fun openUrl(url: String) = main.post { openExternal(url) }
+
+        /** Tailscale VPN on this phone, not the Tailscale container on the computer. */
+        @JavascriptInterface
+        fun phoneTailscale(): String = PhoneTailscale.status(this@MainActivity).toString()
+
+        @JavascriptInterface
+        fun phoneTailscaleSet(on: Boolean): String = onMain {
+            PhoneTailscale.request(this@MainActivity, on).toString()
+        }
+
+        @JavascriptInterface
+        fun phoneTailscaleOpen() = main.post { PhoneTailscale.open(this@MainActivity) }
 
         @JavascriptInterface
         fun openJellyfin(url: String) = main.post {

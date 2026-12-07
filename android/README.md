@@ -31,6 +31,16 @@ Pairing the same address again keeps one entry on the phone and stores the new t
 - Plain HTTP is allowed only to `*.ts.net` names
   (`res/xml/network_security_config.xml`); Tailscale's WireGuard tunnel
   encrypts the traffic.
+- Tailscale on the phone is the official Tailscale app (`com.tailscale.ipn`).
+  Home, Services, and the pairing screen send `CONNECT_VPN` /
+  `DISCONNECT_VPN` to it. A current Tailscale build receives that in
+  `AutomationActivity`. An older build receives the broadcast on
+  `IPNReceiver`. Hog does not run its own VPN. The user signs in and
+  allows the VPN inside Tailscale once. Android allows one VPN, so
+  another VPN app has to be off. Turning the phone's Tailscale off drops
+  this phone off the tailnet. The Tailscale container on the computer
+  still cannot be stopped from the phone, because that is how the phone
+  reaches hog.
 - QR scanning: zxing-android-embedded. A camera app that scans hog's QR
   (`hogpair://pair?...`) also opens the app.
 

@@ -210,6 +210,7 @@ function showPair(message = "", adding = false) {
   $("pair-submit").textContent = has || adding ? "Pair this hog" : "Pair";
   $("pair-error").textContent = message;
   $("app-version").textContent = cfg.version ? `Hog phone app ${cfg.version}` : "";
+  paintPhoneTailscale();
 }
 
 function backToHogs() {
@@ -269,6 +270,7 @@ function go(tab) {
 
 function refresh(tab) {
   clearTimeout(timers.poll);
+  paintPhoneTailscale();
   const job = { home: loadHome, mining: loadMining, services: loadServices, files: loadFiles }[tab];
   if (!job) return;
   job().catch((error) => {
@@ -278,6 +280,113 @@ function refresh(tab) {
     const every = { home: 8000, services: 10000, mining: 5000 }[tab];
     if (every && current === tab && !$("app-view").hidden) timers.poll = setTimeout(() => refresh(tab), every);
   });
+}
+
+// ---------- Tailscale on this phone ----------
+let demoPhoneVpn = false;
+
+function readPhoneTailscale() {
+  if (!native || typeof native.phoneTailscale !== "function") {
+    return {
+      installed: true,
+      vpn: demoPhoneVpn,
+      tailscale: demoPhoneVpn,
+      demo: true,
+      detail: demoPhoneVpn
+        ? "Preview: treated as on. On a phone this is the Tailscale app's VPN."
+        : "Preview: treated as off. On a phone this switch talks to the Tailscale app.",
+    };
+  }
+  try {
+    const status = JSON.parse(native.phoneTailscale());
+    if (status && typeof status === "object") return status;
+  } catch { /* the card explains the failure */ }
+  return { installed: false, vpn: false, tailscale: false, detail: "Could not read Tailscale on this phone." };
+}
+
+function phoneTailscaleCard(status) {
+  const missing = status.installed === false;
+  const on = !missing && Boolean(status.vpn || status.tailscale);
+  const badge = missing ? "Missing" : on ? (status.tailscale ? "On" : "VPN on") : "Off";
+  const turn = () => {
+    if (missing) {
+      if (native && typeof native.phoneTailscaleOpen === "function") native.phoneTailscaleOpen();
+      else toast("Install Tailscale from the Play Store, sign in, and allow its VPN.");
+      return;
+    }
+    if (on) {
+      sheet(
+        el("p", { class: "sheet-title", text: "Turn Tailscale off on this phone?" }),
+        el("p", { class: "note", text: "The computer stays up. This phone leaves the tailnet until you turn Tailscale back on." }),
+        el("div", { class: "sheet-actions" },
+          el("button", { class: "ghost", type: "button", text: "Cancel", onclick: closeSheet }),
+          el("button", { class: "danger", type: "button", text: "Turn off", onclick: () => { closeSheet(); applyPhoneTailscale(false); } })));
+      return;
+    }
+    applyPhoneTailscale(true);
+  };
+  return el("article", { class: "card phone-ts" },
+    el("div", { class: "ct-head" },
+      el("span", { class: "ct-name", text: "Tailscale on this phone" }),
+      el("span", { class: `badge ${on ? "running" : missing ? "missing" : ""}`, text: badge })),
+    el("p", { class: "note", text: status.detail || "" }),
+    el("div", { class: "ct-actions" },
+      el("button", { class: on ? "danger" : "primary", type: "button", text: missing ? "Install Tailscale" : on ? "Turn off" : "Turn on", onclick: turn }),
+      missing ? null : el("button", { class: "ghost", type: "button", text: "Open Tailscale", onclick: () => {
+        if (native && typeof native.phoneTailscaleOpen === "function") native.phoneTailscaleOpen();
+        else toast("On a phone this opens the Tailscale app.");
+      } })));
+}
+
+function paintPhoneTailscale(status) {
+  const cardStatus = status || readPhoneTailscale();
+  for (const id of ["pair-tailscale", "home-tailscale", "phone-tailscale"]) {
+    const host = $(id);
+    if (host) host.replaceChildren(phoneTailscaleCard(cardStatus));
+  }
+}
+
+function applyPhoneTailscale(on) {
+  if (!native || typeof native.phoneTailscaleSet !== "function") {
+    demoPhoneVpn = Boolean(on);
+    paintPhoneTailscale();
+    toast(on ? "Preview only. On a phone this turns Tailscale on." : "Preview only. On a phone this turns Tailscale off.");
+    return;
+  }
+  let res;
+  try {
+    res = JSON.parse(native.phoneTailscaleSet(Boolean(on)));
+  } catch (error) {
+    toast(error.message || "That did not work.", true);
+    return;
+  }
+  if (!res.ok) {
+    toast(res.error || "That did not work.", true);
+    if (res.needs === "install" && typeof native.phoneTailscaleOpen === "function") native.phoneTailscaleOpen();
+  } else {
+    toast(on ? "Asking Tailscale to connect." : "Asking Tailscale to disconnect.");
+  }
+  paintPhoneTailscale();
+  watchPhoneTailscale(Boolean(on));
+}
+
+function watchPhoneTailscale(wantOn) {
+  clearInterval(timers.phoneTs);
+  let n = 0;
+  timers.phoneTs = setInterval(() => {
+    const status = readPhoneTailscale();
+    paintPhoneTailscale(status);
+    const up = Boolean(status.vpn || status.tailscale);
+    n += 1;
+    if (up === wantOn || n >= 8) {
+      clearInterval(timers.phoneTs);
+      if (n >= 8 && up !== wantOn) {
+        toast(wantOn
+          ? "Tailscale did not connect. Open the Tailscale app, allow the VPN, and try again. Another VPN has to be off first."
+          : "A VPN is still connected. If that is not Tailscale, turn it off in Android's VPN settings.", true);
+      }
+    }
+  }, 1000);
 }
 
 // ---------- containers ----------
@@ -316,6 +425,7 @@ function paintContainers(data) {
         running ? null : el("button", { class: "primary", type: "button", text: "Start", onclick: act("start") }),
         running ? el("button", { class: "ghost", type: "button", text: "Restart", onclick: act("restart") }) : null,
         running && item.name !== "tailscale" ? el("button", { class: "danger", type: "button", text: "Stop", onclick: (e) => confirmSheet(`Stop ${item.name} on ${hogLabel()}?`, "Stop", () => act("stop")(e)) }) : null),
+      item.name === "tailscale" ? el("p", { class: "note", text: "This row is Tailscale on the computer. Stop that one there. The switch above turns Tailscale on and off on this phone." }) : null,
       links.length ? el("div", { class: "ct-links" }, links.map((l) => el("button", { class: "chip", type: "button", text: `${l.label} :${l.port}`, onclick: () => openUrl(l.url) }))) : null));
   }
 }
