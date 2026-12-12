@@ -27,6 +27,7 @@ mkdir -p "${OUT}"
 cp -a \
   "${ROOT}/hog" \
   "${ROOT}/guard.py" \
+  "${ROOT}/ai_box.py" \
   "${ROOT}/shell.py" \
   "${ROOT}/share_page.py" \
   "${ROOT}/bookmark_files.py" \

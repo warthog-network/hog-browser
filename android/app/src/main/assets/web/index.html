@@ -44,6 +44,7 @@
   <div id="app-view" class="app" hidden>
     <header class="top">
       <button id="hog-chip" class="hog-chip" type="button">
+        <img class="top-mark" src="hog-logo.svg" alt="">
         <span id="conn-dot" class="conn" title="Connection"></span>
         <span class="hog-chip-main">
           <span id="hog-chip-name" class="hog-chip-name">Choose a hog</span>
@@ -55,10 +56,12 @@
 
     <section id="tab-home" class="tab" data-tab="home">
       <div class="tab-head"><h2>Home</h2><button class="ghost" data-refresh="home" type="button">Refresh</button></div>
+      <div id="home-mining" class="hero"></div>
+      <div class="group">
+        <div id="home-sync" class="card"></div>
+        <div id="home-services" class="cards"></div>
+      </div>
       <div id="home-tailscale"></div>
-      <div id="home-sync" class="card"></div>
-      <div id="home-mining" class="card"></div>
-      <div id="home-services" class="cards"></div>
     </section>
 
     <section id="tab-mining" class="tab" data-tab="mining" hidden>
@@ -69,9 +72,10 @@
           <button class="ghost" data-refresh="mining" type="button">Refresh</button>
         </div>
       </div>
-      <div id="mining-stats"></div>
-      <div id="mining-node" class="card"></div>
+      <p class="kicker">Rigs</p>
       <div id="mining-workers" class="cards"></div>
+      <div id="mining-node" class="card"></div>
+      <div id="mining-stats"></div>
     </section>
 
     <section id="tab-services" class="tab" data-tab="services" hidden>
@@ -83,7 +87,7 @@
         <p id="jelly-url" class="mono link-text"></p>
         <button id="jelly-app" class="primary big" type="button">Open in Jellyfin app</button>
         <button id="jelly-browser" class="ghost" type="button">Open in browser</button>
-        <p class="note">The Jellyfin app asks for the server address once: use the address above.</p>
+        <p class="note">The Jellyfin app asks for that address once.</p>
       </div>
       <p id="containers-note" class="note"></p>
       <div id="containers-list" class="cards"></div>
@@ -98,12 +102,12 @@
         </div>
       </div>
       <div id="files-roots" class="chips"></div>
-      <form id="files-search-form" class="search"><input id="files-search" type="search" placeholder="Search this folder" autocomplete="off"></form>
       <div class="files-nav">
-        <button id="files-back" class="ghost" type="button" disabled>Back</button>
-        <button id="files-forward" class="ghost" type="button" disabled>Forward</button>
+        <button id="files-back" class="ghost" type="button" disabled aria-label="Back">←</button>
+        <button id="files-forward" class="ghost" type="button" disabled aria-label="Forward">→</button>
+        <nav id="files-crumbs" class="crumbs"></nav>
       </div>
-      <nav id="files-crumbs" class="crumbs"></nav>
+      <form id="files-search-form" class="search"><input id="files-search" type="search" placeholder="Search this folder" autocomplete="off"></form>
       <div id="files-uploads" class="uploads" hidden></div>
       <ul id="files-list" class="files"></ul>
       <p id="files-note" class="note"></p>
@@ -136,15 +140,19 @@
   </div>
   <div id="viewer" class="viewer" hidden>
     <div class="viewer-bar">
-      <button id="viewer-back" class="ghost" type="button">Back</button>
-      <button id="viewer-forward" class="ghost" type="button">Forward</button>
+      <button id="viewer-back" class="ghost" type="button" aria-label="Back">←</button>
       <p id="viewer-name" class="viewer-name"></p>
-      <button id="viewer-out" class="ghost" type="button" aria-label="Zoom out">−</button>
-      <button id="viewer-in" class="ghost" type="button" aria-label="Zoom in">+</button>
+      <button id="viewer-forward" class="ghost" type="button" aria-label="Forward">→</button>
       <button id="viewer-more" class="ghost" type="button">More</button>
       <button id="viewer-close" class="ghost" type="button">Close</button>
     </div>
-    <div id="viewer-stage" class="viewer-stage"></div>
+    <div class="viewer-frame">
+      <div id="viewer-stage" class="viewer-stage"></div>
+      <div class="viewer-zoom">
+        <button id="viewer-in" class="ghost" type="button" aria-label="Zoom in">+</button>
+        <button id="viewer-out" class="ghost" type="button" aria-label="Zoom out">−</button>
+      </div>
+    </div>
   </div>
   <div id="toast" class="toast" role="status" hidden></div>
 

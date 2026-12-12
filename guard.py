@@ -25,6 +25,16 @@ import urllib.request
 import hashlib
 from pathlib import Path
 
+from ai_box import (
+    AI_NETWORK,
+    OLLAMA_NAME,
+    OPENWEBUI_NAME,
+    LocalAi,
+    is_ai_image,
+    is_ollama_image,
+    is_open_webui_image,
+)
+
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$")
 QR_PATH_RE = re.compile(r"^/config/peer[A-Za-z0-9_-]{0,32}/[A-Za-z0-9_.-]{1,40}\.png$")
 PEER_CONF_RE = re.compile(r"^/config/peer[A-Za-z0-9_-]{0,32}/[A-Za-z0-9_.-]{1,40}\.conf$")
@@ -267,6 +277,8 @@ def allowed_run_network(name, image, network):
         return True
     if mode in {TAILSCALE_NETWORK, "host"}:
         return is_tailscale_image(name, image)
+    if mode == AI_NETWORK:
+        return is_ai_image(name, image)
     return False
 
 
@@ -1114,6 +1126,8 @@ def image_brings_command(image):
         or "tailscale" in text
         or "cartesi" in text
         or "jellyfin" in text
+        or "ollama" in text
+        or "open-webui" in text
     )
 
 
@@ -1844,7 +1858,7 @@ def parse_run(cmdline):
             else:
                 mode = token.split("=", 1)[1]
                 index += 1
-            if network or mode not in {TAILSCALE_NETWORK, "host"}:
+            if network or mode not in {TAILSCALE_NETWORK, "host", AI_NETWORK}:
                 raise CommandError("That flag is not available.")
             network = mode
             continue
@@ -2609,7 +2623,7 @@ def samba_binding_problem(info):
     return ""
 
 
-class Guard:
+class Guard(LocalAi):
     def __init__(self, data_dir, docker="docker", engine_cmd=None, origin="http://127.0.0.1:4188"):
         self.data = wallet_dir(data_dir)
         self.docker = docker
@@ -4640,7 +4654,11 @@ class Guard:
             return None, "Docker returned an unreadable description."
         if not isinstance(payload, list) or not payload or not isinstance(payload[0], dict):
             return None, "Docker returned an unreadable description."
-        return payload[0], ""
+        info = payload[0]
+        # docker inspect also succeeds for a volume or network of the same name.
+        if not isinstance(info.get("State"), dict):
+            return None, ""
+        return info, ""
 
     def container_run(self, name, args, timeout=8):
         sock = self.container_sock(name)
@@ -5043,6 +5061,11 @@ class Guard:
                 payload["docker"] = True
             else:
                 payload["docker"] = self.docker_running()
+        if isinstance(payload, dict) and "items" in payload and "ai" not in payload:
+            try:
+                payload.update(self.ai_status_fields(models=False, items=payload.get("items")))
+            except Exception:
+                pass
         return self._attach_gpu(payload)
 
     def link_hosts(self, items=None, force=False):
@@ -6101,6 +6124,11 @@ class Guard:
                 if NVIDIA_CAPS_ENV not in env:
                     extra.append(NVIDIA_CAPS_ENV)
                 env = tuple(env) + tuple(extra)
+        if is_ai_image(name, image) or name in {OLLAMA_NAME, OPENWEBUI_NAME}:
+            prepared, problem = self._prepare_ai_container(name, image, ports, env, side)
+            if problem:
+                return None, problem
+            mounts, env, ports, network, gpus, memory = prepared
         if tailscale:
             mounts = (*mounts, TAILSCALE_STATE_MOUNT)
             vpn = True
@@ -6138,9 +6166,16 @@ class Guard:
                 self.run(["rm", "-f", name], timeout=20)
             return None, reason
         self.remember(name)
+        if is_ai_image(name, image) or name in {OLLAMA_NAME, OPENWEBUI_NAME}:
+            self.save_runtime(name, side)
         problem = self.prepare_tailscale_firewall(name, started)
         if problem:
             return None, problem
+        if is_open_webui_image(name, image) or name == OPENWEBUI_NAME:
+            try:
+                self._publish_open_webui()
+            except Exception:
+                pass
         return started, ""
 
     def set_container_runtime(self, name, side):
@@ -6998,6 +7033,30 @@ class Guard:
             return self._mark_docker(self.set_peer_endpoint(name))
         if action == "tailscale-up":
             return self._mark_docker(self.tailscale_up())
+        if action == "ai-models":
+            return self._mark_docker(self.ai_status(models=True))
+        if action == "ai-pull":
+            return self._mark_docker(self.pull_ai_model(name, progress=progress))
+        if action == "ai-delete":
+            return self._mark_docker(self.delete_ai_model(name))
+        if action == "ai-editor-install":
+            return self._mark_docker(self.install_continue_extension())
+        if action == "ai-editor-connect":
+            return self._mark_docker(self.write_continue_config())
+        if action == "ai-editor-pull":
+            return self._mark_docker(self.pull_continue_models(progress=progress))
+        if action == "ai-code-folder":
+            return self._mark_docker(self.set_code_folder(name))
+        if action == "ai-code-start":
+            return self._mark_docker(self.start_code_chat(name, progress=progress))
+        if action == "ai-code-stop":
+            return self._mark_docker(self.stop_code_chat())
+        if action == "ai-tailnet-share":
+            return self._mark_docker(self.share_ai_tailnet())
+        if action == "ai-tailnet-stop":
+            return self._mark_docker(self.unshare_ai_tailnet())
+        if action == "ai-chat":
+            return self._mark_docker(self.ask_ai(name))
         if action in {"run", "recreate"}:
             return self._mark_docker(self.apply_command(name, replace=action == "recreate", runtime=image, progress=progress))
         return self._mark_docker(self._act(action, name, image))
@@ -7158,6 +7217,8 @@ class Guard:
                     "items": self.items(),
                 }
             self.save_runtime(name, runtime)
+        elif is_ai_image(name, image) and self.runtime_available(RUNTIME_ENGINE):
+            self.save_runtime(name, RUNTIME_ENGINE)
         command_text = canonical_command(name, image, ports, vpn, command, env, sysctls, (), network)
         if "wireguard" in image.lower():
             problem = self.load_wireguard_module()
@@ -7217,6 +7278,11 @@ class Guard:
                 if NVIDIA_CAPS_ENV not in env:
                     extra.append(NVIDIA_CAPS_ENV)
                 env = tuple(env) + tuple(extra)
+        if is_ai_image(name, image):
+            prepared, problem = self._prepare_ai_container(name, image, ports, env, self.container_runtime(name))
+            if problem:
+                return {"ok": False, "error": problem, "items": self.items(), "command": command_text}
+            mounts, env, ports, network, gpus, memory = prepared
         if "tailscale" in image.lower() or name == "tailscale":
             mounts = (*mounts, TAILSCALE_STATE_MOUNT)
             side = self.container_runtime(name)
@@ -7259,6 +7325,8 @@ class Guard:
             self.save_runtime(name, self.container_runtime(name))
         elif jellyfin:
             self.save_runtime(name, RUNTIME_ENGINE if self.gpu_enabled() else self.container_runtime(name))
+        elif is_ai_image(name, image):
+            self.save_runtime(name, self.container_runtime(name))
         problem = self.prepare_tailscale_firewall(name, info)
         if problem:
             return {"ok": False, "error": problem, "items": self.items(), "command": command_text}
@@ -7279,6 +7347,39 @@ class Guard:
                 notice = f"{verb} {name}. Start tailscale, open its card, and press Publish to the phone. In Jellyfin, add a library at /media."
             if self.gpu_enabled():
                 notice = f"{notice} In Dashboard → Playback → Transcoding, pick NVIDIA NVENC. Docker Desktop settings do not carry over to Docker Engine."
+        if is_open_webui_image(name, image):
+            dns, live = self.tailscale_dns()
+            problem, enable = self._publish_open_webui() if live else ("", "")
+            port = self.openwebui_host_port()
+            if enable:
+                notice = (
+                    f"{verb} {name}. Allow Tailscale serve once from this panel. "
+                    "The first account you create in Open WebUI becomes the admin."
+                )
+            elif problem:
+                notice = f"{verb} {name}. {problem}"
+            elif live and port and self.tailscale_ipv4():
+                notice = (
+                    f"{verb} {name}. On this computer open http://127.0.0.1:{port}. "
+                    f"On your phone open https://{self.tailscale_ipv4()}:{port}. "
+                    "The first account you create in Open WebUI becomes the admin."
+                )
+            elif port:
+                notice = (
+                    f"{verb} {name}. On this computer open http://127.0.0.1:{port}. "
+                    "Start Tailscale and sign in to reach it from your phone. "
+                    "The first account you create in Open WebUI becomes the admin."
+                )
+            if not any(item.get("name") == OLLAMA_NAME and item.get("state") == "running" for item in self.items() if isinstance(item, dict)):
+                notice = f"{notice} Start Ollama too so the chat page can reach models."
+        if is_ollama_image(name, image):
+            if gpus:
+                notice = f"{verb} {name}. Ollama is using the NVIDIA GPU on Docker Engine."
+            else:
+                notice = (
+                    f"{verb} {name}. No NVIDIA GPU is available to this runtime, so Ollama will run on the CPU. "
+                    "That is slower, especially for larger models."
+                )
         return {
             "ok": True,
             "error": "",

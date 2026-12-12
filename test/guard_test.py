@@ -2968,8 +2968,12 @@ class ServiceLinksTest(unittest.TestCase):
                 ["http://127.0.0.1:8096", "http://hog.tail314642.ts.net:8096", "http://100.119.132.89:8096"],
             )
             self.assertEqual(payload["items"][1]["links"], [])
-            self.assertEqual(len(calls), 1)
-            self.assertNotIn("ai", payload)
+            # Container links and the AI tailnet row both ask once. The real
+            # link_hosts caches the second ask.
+            self.assertEqual(len(calls), 2)
+            self.assertIs(calls[0], calls[1])
+            self.assertIn("ai", payload)
+            self.assertIn("ollama", payload["ai"])
 
     def test_link_hosts_skips_tailscale_when_not_running_and_caches(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -3003,29 +3007,131 @@ class ServiceLinksTest(unittest.TestCase):
             self.assertEqual(len(asked), count)
 
 
-class LegacyAiSettingsTest(unittest.TestCase):
-    def test_old_ai_state_files_and_actions_are_ignored(self):
+class LocalAiPanelTest(unittest.TestCase):
+    def test_model_names_and_hog_ai_network(self):
+        from ai_box import valid_model_name
+        from guard import AI_NETWORK, OLLAMA_NAME, OPENWEBUI_NAME, allowed_run_network
+
+        self.assertEqual(OLLAMA_NAME, "hog-ollama")
+        self.assertEqual(OPENWEBUI_NAME, "hog-open-webui")
+        self.assertEqual(AI_NETWORK, "hog-ai")
+        self.assertTrue(valid_model_name("qwen2.5-coder:14b"))
+        self.assertFalse(valid_model_name("not a model"))
+        self.assertFalse(valid_model_name("../etc/passwd"))
+        self.assertTrue(allowed_run_network("hog-ollama", "ollama/ollama:latest", "hog-ai"))
+        self.assertTrue(allowed_run_network("hog-open-webui", "ghcr.io/open-webui/open-webui:main", "hog-ai"))
+        self.assertFalse(allowed_run_network("ubuntu", "ubuntu:24.04", "hog-ai"))
+        self.assertFalse(allowed_run_network("hog-ollama", "ubuntu:24.04", "hog-ai"))
+        self.assertTrue(hasattr(guard_module, "OLLAMA_NAME"))
+
+    def test_ai_actions_report_status(self):
         with tempfile.TemporaryDirectory() as folder:
             Path(folder, "ai.json").write_text(json.dumps({"ollamaPort": 11434, "openWebuiPort": 3000}), encoding="utf-8")
-            Path(folder, "ai-code.json").write_text(json.dumps({"folder": "~/proj", "model": "qwen2.5-coder:14b"}), encoding="utf-8")
             guard = Guard(folder, docker="docker")
+            rows = [{"name": "hog-ollama", "state": "running", "image": "ollama/ollama:latest", "reason": "", "runtime": "engine", "ports": []}]
             guard.docker_running = lambda: True
-            guard.items = lambda: [{"name": "hog-ollama", "state": "running", "image": "ollama/ollama:latest", "reason": "", "runtime": "engine", "ports": []}]
+            guard.items = lambda: rows
             guard._offline_items = lambda: []
             guard.media_view = lambda: ("", [])
             guard.wireguard_module_loaded = lambda: True
             guard.jellyfin_gpu_fields = lambda: {}
             guard.runtime_fields = lambda: {}
+            guard.ai_gpu_fields = lambda: {"ready": False, "name": "", "memoryMb": 0, "notice": "CPU"}
+            guard.list_ai_models = lambda: ([], "")
+            guard.editor_status_fields = lambda *args, **kwargs: {"found": False, "continueInstalled": False, "missingModels": [], "modelsKnown": False}
+            guard.code_chat_fields = lambda *args, **kwargs: {"running": False, "state": "missing", "model": "qwen2.5-coder:14b"}
+            guard.engine_status = lambda: {"ok": True, "docker": True, "error": "", "items": rows}
             listed = guard.handle("list")
             self.assertTrue(listed["ok"])
-            self.assertNotIn("ai", listed)
-            self.assertEqual(listed["items"][0]["links"], [])
-            for action in ("ai-models", "ai-pull", "ai-code-start", "ai-editor-connect"):
-                payload = guard.handle(action, "qwen2.5-coder:14b")
-                self.assertFalse(payload.get("ok"), action)
-                self.assertNotIn("ai", payload)
-            self.assertFalse(hasattr(guard, "start_code_chat"))
-            self.assertFalse(hasattr(guard_module, "OLLAMA_NAME"))
+            self.assertEqual(listed["ai"]["ollama"]["state"], "running")
+            self.assertEqual(listed["ai"]["ollama"]["port"], 11434)
+            status = guard.handle("ai-models")
+            self.assertTrue(status["ok"])
+            self.assertIn("suggestions", status["ai"])
+            refused = guard.handle("ai-pull", "not a model")
+            self.assertFalse(refused["ok"])
+            self.assertIn("ai", refused)
+            self.assertTrue(hasattr(guard, "start_code_chat"))
+
+    def test_ollama_base_is_loopback_or_tailnet_only(self):
+        from ai_box import allowed_ollama_base
+        self.assertEqual(allowed_ollama_base("http://127.0.0.1:11434"), "http://127.0.0.1:11434")
+        self.assertEqual(allowed_ollama_base("http://100.119.132.89:11434"), "http://100.119.132.89:11434")
+        self.assertEqual(allowed_ollama_base("http://hog.tail314642.ts.net:11434/"), "http://hog.tail314642.ts.net:11434")
+        for bad in (
+            "http://8.8.8.8:11434",
+            "http://192.168.1.5:11434",
+            "https://100.64.0.1:11434",
+            "http://100.119.132.89:22",
+            "http://evil.ts.net.example:11434",
+            "http://100.119.132.89:11434/api",
+        ):
+            self.assertEqual(allowed_ollama_base(bad), "", bad)
+
+    def test_tailnet_share_and_chat_refuse_the_wrong_target(self):
+        with tempfile.TemporaryDirectory() as folder:
+            Path(folder, "ai.json").write_text(json.dumps({"ollamaPort": 11434, "openWebuiPort": 3000}), encoding="utf-8")
+            guard = Guard(folder, docker="docker")
+            rows = [{"name": "hog-ollama", "state": "running", "image": "ollama/ollama:latest", "reason": "", "runtime": "engine", "ports": []}]
+            guard.docker_running = lambda: True
+            guard.items = lambda: rows
+            guard.engine_status = lambda: {"ok": True, "docker": True, "error": "", "items": rows}
+            guard.ai_gpu_fields = lambda: {"ready": False, "name": "", "memoryMb": 0, "notice": "CPU"}
+            guard.ai_disk_fields = lambda: {}
+            guard.editor_status_fields = lambda *args, **kwargs: {"found": False}
+            guard.code_chat_fields = lambda *args, **kwargs: {"running": False}
+            guard.link_hosts = lambda *args, **kwargs: {"tailscaleIp": "", "tailscaleDns": "", "serve": {}, "hostNetwork": False}
+            stopped = dict(rows[0])
+            stopped["state"] = "missing"
+            guard.items = lambda: [stopped]
+            refused = guard.handle("ai-tailnet-share")
+            self.assertFalse(refused["ok"])
+            self.assertIn("Start Ollama", refused["error"])
+            guard.items = lambda: rows
+            guard.tailscale_dns = lambda: ("", False)
+            offline = guard.handle("ai-tailnet-share")
+            self.assertFalse(offline["ok"])
+            published = []
+            guard.tailscale_dns = lambda: ("hog.tail314642.ts.net", True)
+            guard.publish_port = lambda port, kind="": published.append((port, kind)) or ("", "")
+            guard.link_hosts = lambda *args, **kwargs: {
+                "tailscaleIp": "100.119.132.89",
+                "tailscaleDns": "hog.tail314642.ts.net",
+                "serve": {11434: {"kind": "tcp", "port": 11434}},
+                "hostNetwork": True,
+            }
+            shared = guard.handle("ai-tailnet-share")
+            self.assertTrue(shared["ok"], shared.get("error"))
+            self.assertEqual(published, [(11434, "tcp")])
+            self.assertEqual(shared["ai"]["tailnet"]["apiUrl"], "http://100.119.132.89:11434")
+            chat = guard.handle("ai-chat", json.dumps({"model": "qwen2.5:14b", "prompt": "hi", "host": "http://8.8.8.8:11434"}))
+            self.assertFalse(chat["ok"])
+            self.assertTrue(chat.get("aiChat"))
+            self.assertNotIn("8.8.8.8", chat["error"])
+
+    def test_chat_page_waits_until_it_answers(self):
+        from ai_box import loopback_http_ready
+        self.assertFalse(loopback_http_ready(9, timeout=0.2))
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.end_headers()
+
+            def log_message(self, *_args):
+                return
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            self.assertTrue(loopback_http_ready(port, timeout=1))
+        finally:
+            server.shutdown()
+            server.server_close()
 
 
 def _wallet(body="11" * 20):

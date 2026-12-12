@@ -533,6 +533,7 @@ function friendlyError(code, description) {
   if (code <= -200 && code > -300) return "The site certificate was not accepted";
   if (code === -105) return "Could not find that site";
   if (code === -106) return "You are offline";
+  if (code === -101) return "The connection was reset. If this page just started, wait a few seconds and try again.";
   if (code === -102 || code === -118) return "The site did not answer";
   return description ? `Could not open that page (${description})` : "Could not open that page";
 }
@@ -1067,6 +1068,21 @@ async function pickShareFolder() {
   if (picked && safePath(picked[0])) onContainers(`containers:share-network:${picked[0]}`);
 }
 
+async function pickCodeFolder(current) {
+  let start = os.homedir();
+  const text = String(current || "").trim();
+  if (text && safePath(text)) {
+    const expanded = text.startsWith("~") ? path.join(os.homedir(), text.slice(1)) : text;
+    try {
+      if (fs.existsSync(expanded) && fs.statSync(expanded).isDirectory()) start = expanded;
+    } catch {
+      /* keep the home folder */
+    }
+  }
+  const picked = await pickOne({ title: "Choose a project folder for Code chat", defaultPath: start, properties: ["openDirectory"] });
+  if (picked && safePath(picked[0])) onContainers(`containers:ai-code-folder:${picked[0]}`);
+}
+
 async function pickLibrary(kind) {
   const folders = kind === "folder";
   const picked = await pickOne({
@@ -1175,7 +1191,7 @@ function onBookmarks(command) {
 
 // ---------------------------------------------------------------- containers (guard.py)
 
-const CONTAINER_ACTIONS = new Set("list add remove start stop restart logs launch create run recreate engine engine-start docker-engine-install docker-desktop-install docker-group-join docker-wsl-install shell shell-close commit modprobe endpoint tailscale-up share-list share-status share-computer share-network share-remove share-publish share-pick share-drop media-open media-mkdir media-remove media-pick media-pick-folder browser-default browser-default-set browser-default-clear jellyfin-gpu jellyfin-gpu-set jellyfin-gpu-clear jellyfin-gpu-install runtime-set network-list network-create network-remove network-connect network-disconnect update-status update-check update-check-now update-install update-restart samba-status samba-save samba-on samba-off bzminer-save bzminer-start bzminer-stop".split(" "));
+const CONTAINER_ACTIONS = new Set("list add remove start stop restart logs launch create run recreate engine engine-start docker-engine-install docker-desktop-install docker-group-join docker-wsl-install shell shell-close commit modprobe endpoint tailscale-up share-list share-status share-computer share-network share-remove share-publish share-pick share-drop media-open media-mkdir media-remove media-pick media-pick-folder browser-default browser-default-set browser-default-clear jellyfin-gpu jellyfin-gpu-set jellyfin-gpu-clear jellyfin-gpu-install runtime-set network-list network-create network-remove network-connect network-disconnect update-status update-check update-check-now update-install update-restart samba-status samba-save samba-on samba-off bzminer-save bzminer-start bzminer-stop ai-models ai-pull ai-delete ai-editor-install ai-editor-connect ai-editor-pull ai-code-pick ai-code-folder ai-code-start ai-code-stop ai-tailnet-share ai-tailnet-stop ai-chat".split(" "));
 
 // The default-browser buttons point at the preview's own .desktop file
 // (lib/default-browser.js). Update actions are handled below: they must
@@ -1187,6 +1203,7 @@ function onContainers(command) {
   const rest = second < 0 ? "" : command.slice(second + 1);
   if (!CONTAINER_ACTIONS.has(action)) return;
   if (action === "share-pick") return void pickShareFolder();
+  if (action === "ai-code-pick") return void pickCodeFolder(rest);
   if (action === "media-pick") return void pickLibrary("files");
   if (action === "media-pick-folder") return void pickLibrary("folder");
   if (action.startsWith("update-")) return void onPreviewUpdateAction(action);

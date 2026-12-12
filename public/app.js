@@ -3214,9 +3214,10 @@ function setWalletOpen(open) {
   tab.hidden = false;
   tab.classList.remove("is-hot");
   edgeFace("wallet", open);
-  $("wallet-edge-label").textContent = "Wallet";
+  $("wallet-edge-label").textContent = "AI";
   tab.setAttribute("aria-expanded", open ? "true" : "false");
-  tab.setAttribute("aria-label", open ? "Hide wallet" : "Wallet");
+  tab.setAttribute("aria-label", open ? "Hide AI" : "AI");
+  if (open) desktopCommand("containers:ai-models");
   if (!open && wallet.contains(document.activeElement)) tab.focus();
   localStorage.setItem(WALLET_OPEN_KEY, open ? "1" : "0");
   hideEdgePill();
@@ -3427,7 +3428,7 @@ function composeCommand(spec) {
 
 function imageBringsCommand(image) {
   const text = String(image || "").toLowerCase();
-  return text.includes("wireguard") || text.includes("tailscale") || text.includes("cartesi") || text.includes("jellyfin");
+  return text.includes("wireguard") || text.includes("tailscale") || text.includes("cartesi") || text.includes("jellyfin") || text.includes("ollama") || text.includes("open-webui");
 }
 
 function allowedLaunchNetwork(name, image, network) {
@@ -3435,6 +3436,10 @@ function allowedLaunchNetwork(name, image, network) {
   const img = String(image || "").toLowerCase();
   if (network === "hog-tailscale" || network === "host") {
     return name === "tailscale" && img.includes("tailscale");
+  }
+  if (network === "hog-ai") {
+    return (name === "hog-ollama" && img.startsWith("ollama/ollama"))
+      || (name === "hog-open-webui" && img.includes("open-webui/open-webui"));
   }
   return false;
 }
@@ -3556,7 +3561,7 @@ function readLaunch(text) {
     }
     if (token === "--network" || token === "--net" || token.startsWith("--network=") || token.startsWith("--net=")) {
       const value = token === "--network" || token === "--net" ? tokens[index + 1] : token.slice(token.indexOf("=") + 1);
-      if ((value !== "hog-tailscale" && value !== "host") || network) return null;
+      if ((value !== "hog-tailscale" && value !== "host" && value !== "hog-ai") || network) return null;
       network = value;
       index += token === "--network" || token === "--net" ? 2 : 1;
       continue;
@@ -4717,6 +4722,19 @@ const ACCORDION_DEFAULTS = {
   "network-create-wrap": false,
   "network-attach-wrap": false,
   "exit-node-guide": false,
+  "ai-group-mid": true,
+  "ai-group-small": false,
+  "ai-group-large": false,
+  "ai-group-pull": false,
+  "ai-group-installed": true,
+  "ai-editor-advanced": false,
+  "ai-code-advanced": false,
+  "ai-fold-ollama": true,
+  "ai-fold-tailnet": true,
+  "ai-fold-webui": false,
+  "ai-fold-editor": false,
+  "ai-fold-code": false,
+  "ai-fold-models": false,
 };
 
 function accordionOpen(id, fallback) {
@@ -4756,7 +4774,7 @@ function pruneAccordions() {
     }
     let changed = false;
     for (const id of Object.keys(saved)) {
-      if (id.startsWith("ai-")) {
+      if (id.startsWith("ai-") && !document.getElementById(id)) {
         delete saved[id];
         changed = true;
       }
@@ -4769,7 +4787,7 @@ function pruneAccordions() {
 
 function restoreAccordions() {
   pruneAccordions();
-  document.querySelectorAll("#browser-settings details[id]").forEach((el) => {
+  document.querySelectorAll("#browser-settings details[id], #ai-panel details[id]").forEach((el) => {
     el.open = accordionOpen(el.id, el.open);
     rememberAccordion(el);
   });
@@ -4841,6 +4859,789 @@ function statusPill(label, kind) {
   pill.className = `pill${kind ? ` is-${kind}` : ""}`;
   pill.textContent = label;
   return pill;
+}
+
+const MODEL_NAME_RE = /^(?:[a-z0-9]+(?:[._-][a-z0-9]+)*\/){0,2}[a-z0-9]+(?:[._-][a-z0-9]+)*(?::[a-z0-9]+(?:[._-][a-z0-9]+)*)?$/;
+const CODE_CHAT_DEFAULT_MODEL = "qwen2.5-coder:14b";
+const CODE_CHAT_PORTS = ["8501", "8502", "8503", "8504"];
+const CODE_CHAT_MODEL_RE = MODEL_NAME_RE;
+let codeChatBusy = false;
+let codeChatImage = null;
+
+function openVscodeDownload(url) {
+  let allowed = "";
+  try {
+    const parsed = new URL(String(url || "https://code.visualstudio.com/"));
+    if (parsed.protocol !== "https:") return;
+    if (parsed.hostname !== "code.visualstudio.com" && parsed.hostname !== "www.code.visualstudio.com") return;
+    if (parsed.pathname && parsed.pathname !== "/") return;
+    if (parsed.search || parsed.hash || parsed.port) return;
+    if (parsed.username || parsed.password) return;
+    allowed = `https://${parsed.hostname}/`;
+  } catch {
+    return;
+  }
+  if (typeof createTab === "function") createTab();
+  if (typeof openUrl === "function") openUrl(allowed);
+}
+
+function openOllamaLibrary(url) {
+  let allowed = "";
+  try {
+    const parsed = new URL(String(url || "https://ollama.com/library"));
+    if (parsed.protocol !== "https:") return;
+    if (parsed.hostname !== "ollama.com" && parsed.hostname !== "www.ollama.com") return;
+    if (parsed.pathname !== "/library" && !parsed.pathname.startsWith("/library/")) return;
+    if (parsed.search || parsed.hash || parsed.port) return;
+    if (parsed.username || parsed.password) return;
+    allowed = `https://${parsed.hostname}${parsed.pathname}`;
+  } catch {
+    return;
+  }
+  if (typeof createTab === "function") createTab();
+  if (typeof openUrl === "function") openUrl(allowed);
+}
+
+function startAiPull(name) {
+  const model = String(name || "").trim().toLowerCase();
+  if (!MODEL_NAME_RE.test(model) || model.length > 80 || model.includes("..")) {
+    showToast("Use a model name like qwen2.5:14b.", "error");
+    const error = $("ai-error");
+    if (error) error.textContent = "Use a model name like qwen2.5:14b.";
+    return;
+  }
+  const warning = $("ai-disk-warning");
+  if (warning && !warning.hidden && !window.confirm(`${warning.textContent} Pull ${model} anyway?`)) return;
+  const input = $("ai-pull-name");
+  if (input) input.value = model;
+  const error = $("ai-error");
+  if (error) error.textContent = "";
+  const status = $("ai-status");
+  if (status) status.textContent = `Downloading ${model}…`;
+  setProgress("ai-pull-bar", "ai-pull-bar-fill", "ai-pull-progress", { name: model, status: "Starting download…", percent: null });
+  desktopCommand(`containers:ai-pull:${model}`);
+}
+
+function fitPill(fit) {
+  if (fit === "fits") return statusPill("Fits GPU", "fits");
+  if (fit === "tight") return statusPill("Tight", "tight");
+  if (fit === "over") return statusPill("Needs more VRAM", "over");
+  return statusPill("CPU", "cpu");
+}
+
+function aiGroupSummary(title, blurb) {
+  const summary = document.createElement("summary");
+  const heading = document.createElement("span");
+  heading.className = "ai-group-title";
+  heading.textContent = title;
+  summary.append(heading);
+  if (blurb) {
+    const note = document.createElement("span");
+    note.className = "ai-group-blurb";
+    note.textContent = blurb;
+    summary.append(note);
+  }
+  return summary;
+}
+
+function paintAiCatalog(ai) {
+  const host = $("ai-catalog");
+  if (!host) return;
+  host.replaceChildren();
+  const groups = Array.isArray(ai.groups) && ai.groups.length
+    ? ai.groups
+    : [
+        { id: "mid", title: "Around 9–10 GB", blurb: "A good fit for 12 GB of video memory." },
+        { id: "small", title: "Smaller and faster", blurb: "Lighter models that leave more room for context." },
+        { id: "large", title: "Larger (partly CPU, slow)", blurb: "These usually spill into system RAM on a 12 GB card and run slowly." },
+      ];
+  const openByDefault = { mid: true, small: false, large: false };
+  const suggestions = Array.isArray(ai.suggestions) ? ai.suggestions : [];
+  for (const group of groups) {
+    const rows = suggestions.filter((item) => item && item.group === group.id);
+    if (!rows.length) continue;
+    const groupKey = /^[a-z0-9-]{1,32}$/.test(String(group.id || "")) ? `ai-group-${group.id}` : "";
+    const wrap = document.createElement("details");
+    wrap.className = "ai-group";
+    wrap.dataset.group = group.id || "";
+    if (groupKey) {
+      wrap.id = groupKey;
+      wrap.open = accordionOpen(groupKey, openByDefault[group.id] === true);
+      rememberAccordion(wrap);
+    }
+    wrap.append(aiGroupSummary(group.title || "Models", group.blurb || ""));
+    const list = document.createElement("ul");
+    list.className = "ai-model-list";
+    for (const item of rows) {
+      const li = document.createElement("li");
+      li.className = "ai-model";
+      const copy = document.createElement("div");
+      copy.className = "ai-model-copy";
+      const title = document.createElement("strong");
+      title.textContent = item.label || item.name;
+      const meta = document.createElement("small");
+      meta.textContent = [item.blurb, item.name, item.disk ? `~${item.disk} download` : "", item.category].filter(Boolean).join(" · ");
+      copy.append(title, meta);
+      const actions = document.createElement("div");
+      actions.className = "ai-model-actions";
+      if (item.installed) actions.append(statusPill("Installed", "running"));
+      actions.append(fitPill(item.fit));
+      const pull = document.createElement("button");
+      pull.type = "button";
+      pull.className = "tiny";
+      pull.textContent = item.installed ? "Pull again" : "Pull";
+      pull.addEventListener("click", () => startAiPull(item.name));
+      actions.append(pull);
+      li.append(copy, actions);
+      list.append(li);
+    }
+    wrap.append(list);
+    host.append(wrap);
+  }
+}
+
+function runAiPreset(kind) {
+  const ollama = kind !== "hog-open-webui";
+  const name = ollama ? "hog-ollama" : "hog-open-webui";
+  const image = ollama ? "ollama/ollama:latest" : "ghcr.io/open-webui/open-webui:main";
+  const existing = (lastContainerItems || []).find((item) => item && item.name === name);
+  if (existing && existing.state === "running") return;
+  if (existing && existing.state && existing.state !== "missing") {
+    desktopCommand(`containers:start:${name}`);
+    return;
+  }
+  const preferEngine = runtimeOk("engine") && (!existing || existing.runtime === "engine");
+  const runtime = preferEngine ? "engine" : (runtimeOk("desktop") ? "desktop" : "engine");
+  const status = ollama
+    ? (preferEngine
+      ? "Ollama will run on Docker Engine. The GPU is used when the toolkit is ready. Its API stays on 127.0.0.1."
+      : "Ollama will run on Docker Desktop on the CPU. Its API stays on 127.0.0.1.")
+    : "Open WebUI will join the hog-ai network, listen on 127.0.0.1, and be served to your phone over Tailscale only. The first account you create becomes the admin.";
+  fillLaunch(name, image, status, {
+    ports: ollama
+      ? [{ bind: "127.0.0.1", host: "11434", dest: "11434", proto: "tcp" }]
+      : [{ bind: "127.0.0.1", host: "3000", dest: "8080", proto: "tcp" }],
+    command: [],
+    env: ollama ? [] : ["OLLAMA_BASE_URL=http://hog-ollama:11434"],
+    network: "hog-ai",
+    runtime,
+  });
+  sendLaunch(false);
+}
+
+function paintAiEditor(ai) {
+  const editor = (ai && ai.editor) || {};
+  const host = $("ai-editor-pills");
+  if (host) {
+    host.replaceChildren();
+    host.append(statusPill(editor.found ? "Editor found" : "Editor missing", editor.found ? "running" : "stopped"));
+    host.append(statusPill(editor.continueInstalled ? "Continue installed" : "Continue not installed", editor.continueInstalled ? "running" : "stopped"));
+    host.append(statusPill(editor.ollamaRunning ? "Ollama running" : "Ollama not running", editor.ollamaRunning ? "running" : "stopped"));
+  }
+  const missing = Array.isArray(editor.missingModels) ? editor.missingModels.filter(Boolean) : [];
+  const note = $("ai-editor-note");
+  if (note) {
+    let text = "";
+    if (editor.found && editor.label) text = editor.label;
+    if (editor.modelsKnown && missing.length) {
+      const list = missing.join(", ");
+      text = text ? `${text}. Missing models: ${list}.` : `Missing models: ${list}.`;
+    }
+    note.hidden = !text;
+    note.textContent = text;
+  }
+  const missingWrap = $("ai-editor-missing");
+  if (missingWrap) missingWrap.hidden = Boolean(editor.found);
+  const install = $("ai-editor-install");
+  if (install) {
+    install.hidden = !editor.found;
+    install.disabled = false;
+    install.textContent = editor.continueInstalled ? "Continue is installed" : "Install Continue";
+    if (editor.continueInstalled) install.disabled = true;
+  }
+  const reinstall = $("ai-editor-reinstall");
+  if (reinstall) reinstall.hidden = !editor.found;
+  const connect = $("ai-editor-connect");
+  if (connect) connect.disabled = false;
+  const pull = $("ai-editor-pull");
+  if (pull) {
+    const show = Boolean(editor.modelsKnown && missing.length);
+    pull.hidden = !show;
+    pull.disabled = false;
+    if (show) pull.textContent = missing.length === 1 ? `Pull ${missing[0]}` : `Pull missing models (${missing.length})`;
+  }
+  const href = (editor.downloadUrl || "https://code.visualstudio.com/").trim();
+  ["ai-editor-get", "ai-editor-download-link"].forEach((id) => {
+    const link = $(id);
+    if (link) link.setAttribute("href", href);
+  });
+}
+
+function codeChatUrl(raw) {
+  let parsed;
+  try {
+    parsed = new URL(String(raw || ""));
+  } catch {
+    return "";
+  }
+  if (parsed.protocol !== "http:" || parsed.hostname !== "127.0.0.1") return "";
+  if (!CODE_CHAT_PORTS.includes(parsed.port)) return "";
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) return "";
+  if (parsed.pathname && parsed.pathname !== "/") return "";
+  return `http://127.0.0.1:${parsed.port}/`;
+}
+
+function codeChatModelOptions(code) {
+  const info = code || {};
+  const names = [];
+  const add = (value) => {
+    const name = String(value || "").trim().toLowerCase();
+    if (!name || name.length > 80 || name.includes("embed") || !CODE_CHAT_MODEL_RE.test(name)) return;
+    if (!names.includes(name)) names.push(name);
+  };
+  (Array.isArray(info.models) ? info.models : []).forEach(add);
+  if (!names.length) add(info.model || info.defaultModel || CODE_CHAT_DEFAULT_MODEL);
+  const preferred = String(info.model || info.defaultModel || CODE_CHAT_DEFAULT_MODEL).toLowerCase();
+  const selected = names.includes(preferred) ? preferred : (names.includes(CODE_CHAT_DEFAULT_MODEL) ? CODE_CHAT_DEFAULT_MODEL : (names[0] || ""));
+  return { names, selected };
+}
+
+function codeChatStartCommand(model, folder) {
+  const name = String(model || "").trim().toLowerCase();
+  const path = String(folder || "").trim();
+  if (!name || name.length > 80 || name.includes("embed") || !CODE_CHAT_MODEL_RE.test(name)) return "";
+  if (!path || path.length > 1024 || /[\n\r\0]/.test(path)) return "";
+  if (!path.startsWith("/") && !path.startsWith("~/")) return "";
+  return `containers:ai-code-start:${JSON.stringify({ model: name, folder: path })}`;
+}
+
+function paintAiCode(ai, payload) {
+  const code = (ai && ai.code) || null;
+  if (!code) return;
+  const running = Boolean(code.running);
+  const pills = $("ai-code-pills");
+  if (pills) {
+    pills.replaceChildren();
+    if (code.imagePresent === true || code.imagePresent === false) codeChatImage = code.imagePresent;
+    if (running) codeChatImage = true;
+    if (codeChatImage === true) pills.append(statusPill("Image ready", "running"));
+    else if (codeChatImage === false) pills.append(statusPill("Image not downloaded", "stopped"));
+    else pills.append(statusPill("Image", "stopped"));
+    pills.append(statusPill(running ? "Running" : (code.state && code.state !== "missing" ? code.state : "Stopped"), running ? "running" : "stopped"));
+    const shownModel = running ? (code.runningModel || code.model) : code.model;
+    if (shownModel) pills.append(statusPill(`Model: ${shownModel}`, "engine"));
+  }
+  const select = $("ai-code-model");
+  const keepOptions = !code.modelsKnown && select && select.options.length > 1;
+  if (select && !keepOptions && select.dataset.dirty !== "1" && document.activeElement !== select) {
+    const { names, selected } = codeChatModelOptions(code);
+    select.replaceChildren();
+    for (const name of names) {
+      const option = document.createElement("option");
+      option.value = name;
+      option.textContent = name;
+      select.append(option);
+    }
+    if (selected) select.value = selected;
+  }
+  const input = $("ai-code-folder");
+  if (input && input.dataset.dirty !== "1" && document.activeElement !== input && code.folder) {
+    input.value = code.folder;
+  }
+  const gitNote = $("ai-code-git-note");
+  if (gitNote) {
+    let text = "";
+    if (code.folderError) text = code.folderError;
+    else if (code.folder && code.git === "none") text = "This folder is not a git repo. Aider will run git init and commit each edit, which is how you undo changes. Run git init yourself first if you prefer.";
+    gitNote.hidden = !text;
+    gitNote.textContent = text;
+  }
+  const note = $("ai-code-note");
+  if (note) {
+    let text = "";
+    if (running && code.runningFolder) text = `Chatting about ${code.runningFolder}${code.localUrl ? ` at ${code.localUrl}` : ""}.`;
+    else if (!code.ollamaRunning) text = "Start Ollama first. Code chat uses its models.";
+    else if (code.modelsKnown && !(code.models || []).length) text = "No chat models are installed yet. Pull qwen2.5-coder:14b from the library below.";
+    note.hidden = !text;
+    note.textContent = text;
+  }
+  const pull = payload && payload.codePull;
+  const pulling = Boolean(pull && pull.status && pull.percent !== 100);
+  if (pull) setProgress("ai-code-bar", "ai-code-bar-fill", "ai-code-progress", pull.status ? pull : null);
+  if (pull && !pull.status) codeChatBusy = false;
+  if (payload && payload.ok === false) codeChatBusy = false;
+  const start = $("ai-code-start");
+  if (start) {
+    start.disabled = codeChatBusy;
+    start.textContent = codeChatBusy ? (pulling ? "Downloading…" : "Starting…") : (running ? "Restart" : "Start");
+  }
+  const open = $("ai-code-open");
+  if (open) {
+    const url = codeChatUrl(code.localUrl);
+    open.hidden = !(running && url);
+    open.dataset.url = url;
+  }
+  const stop = $("ai-code-stop");
+  if (stop) {
+    stop.hidden = !running;
+    stop.disabled = false;
+  }
+  const browse = $("ai-code-browse");
+  if (browse) browse.disabled = false;
+}
+
+let aiChatBusy = false;
+let webuiWait = 0;
+
+function armWebuiWait() {
+  if (webuiWait) return;
+  let tries = 0;
+  webuiWait = setInterval(() => {
+    tries += 1;
+    const button = $("ai-run-webui");
+    const still = button && button.textContent === "Open WebUI is starting…";
+    if (!still || tries > 40) {
+      clearInterval(webuiWait);
+      webuiWait = 0;
+      return;
+    }
+    desktopCommand("containers:list");
+  }, 1000);
+}
+
+function paintAiTailnet(ai) {
+  const net = (ai && ai.tailnet) || {};
+  const pills = $("ai-tailnet-pills");
+  if (pills) {
+    pills.replaceChildren();
+    if (net.shared) pills.append(statusPill("API on tailnet", "tailnet"));
+    else if (net.tailscale) pills.append(statusPill("Tailscale on", "engine"));
+    else pills.append(statusPill("Tailscale off", "stopped"));
+  }
+  const url = $("ai-tailnet-url");
+  const lines = [net.apiUrl, net.dnsUrl].filter(Boolean);
+  if (url) {
+    url.hidden = !lines.length;
+    url.textContent = lines.length ? `API ${lines.join(" · ")}` : "";
+  }
+  const share = $("ai-tailnet-share");
+  if (share) share.hidden = Boolean(net.shared);
+  const stop = $("ai-tailnet-stop");
+  if (stop) stop.hidden = !net.shared;
+  const copy = $("ai-tailnet-copy");
+  if (copy) {
+    copy.hidden = !net.apiUrl;
+    copy.dataset.url = net.apiUrl || "";
+  }
+}
+
+function paintAiChatModels(ai) {
+  const list = $("ai-chat-models");
+  const input = $("ai-chat-model");
+  if (!list || !input) return;
+  const names = [];
+  for (const item of Array.isArray(ai.models) ? ai.models : []) {
+    const name = String(item && item.name || "").trim().toLowerCase();
+    if (!name || name.includes("embed") || !MODEL_NAME_RE.test(name) || names.includes(name)) continue;
+    names.push(name);
+  }
+  list.replaceChildren();
+  for (const name of names) {
+    const option = document.createElement("option");
+    option.value = name;
+    list.append(option);
+  }
+  if (!input.value && names.length && document.activeElement !== input) input.value = names[0];
+}
+
+function appendAiChat(kind, text) {
+  const log = $("ai-chat-log");
+  const lineText = String(text || "").trim();
+  if (!log || !lineText) return;
+  const line = document.createElement("p");
+  line.className = kind === "user" ? "is-user" : "is-model";
+  line.textContent = lineText;
+  log.append(line);
+  while (log.children.length > 20) log.removeChild(log.firstElementChild);
+  log.scrollTop = log.scrollHeight;
+}
+
+function paintAi(payload) {
+  if (!payload || !payload.ai) return;
+  const ai = payload.ai;
+  const gpu = ai.gpu || {};
+  const notice = $("ai-gpu-notice");
+  if (notice) notice.textContent = gpu.notice || "";
+  const disk = $("ai-disk-warning");
+  if (disk) {
+    const warning = (ai.disk && ai.disk.warning) || "";
+    disk.hidden = !warning;
+    disk.textContent = warning;
+  }
+  const status = $("ai-status");
+  if (status && Object.prototype.hasOwnProperty.call(payload, "notice")) {
+    status.textContent = payload.notice || "";
+  }
+  const error = $("ai-error");
+  if (error && (Object.prototype.hasOwnProperty.call(payload, "ai") || Object.prototype.hasOwnProperty.call(payload, "error"))) {
+    error.textContent = payload.ok === false ? (payload.error || "") : (ai.modelsError || "");
+  }
+  const paintService = (id, item, extra) => {
+    const host = $(id);
+    if (!host || !item) return;
+    host.replaceChildren();
+    const state = item.state || "missing";
+    host.append(statusPill(state === "running" ? "Running" : state === "missing" ? "Not created" : state, state === "running" ? "running" : "stopped"));
+    if (item.runtime) host.append(statusPill(item.runtime === "engine" ? "Engine" : "Desktop", item.runtime === "engine" ? "engine" : "desktop"));
+    if (item.gpu) host.append(statusPill("GPU", "gpu"));
+    (extra || []).forEach((pill) => host.append(pill));
+  };
+  paintService("ai-ollama-pills", ai.ollama);
+  paintAiTailnet(ai);
+  const webuiExtra = [];
+  if (ai.openWebui && ai.openWebui.phoneUrl) webuiExtra.push(statusPill("Tailnet", "tailnet"));
+  paintService("ai-webui-pills", ai.openWebui, webuiExtra);
+  paintAiEditor(ai);
+  paintAiCode(ai, payload);
+  const urlLine = $("ai-webui-url");
+  const openBtn = $("ai-open-webui");
+  const copyBtn = $("ai-copy-webui");
+  const local = ai.openWebui && ai.openWebui.localUrl;
+  const phone = ai.openWebui && ai.openWebui.phoneUrl;
+  const starting = Boolean(ai.openWebui && ai.openWebui.starting);
+  if (urlLine) {
+    const lines = [local ? `This computer: ${local}` : "", phone ? `Phone: ${phone}` : ""].filter(Boolean);
+    if (!lines.length && starting) lines.push("Still starting. The chat page opens once it answers.");
+    urlLine.hidden = !lines.length;
+    urlLine.textContent = lines.join(" · ");
+  }
+  if (openBtn) {
+    openBtn.hidden = !local;
+    openBtn.dataset.url = local || "";
+  }
+  if (copyBtn) {
+    copyBtn.hidden = !phone;
+    copyBtn.dataset.url = phone || "";
+  }
+  const runOllama = $("ai-run-ollama");
+  if (runOllama) {
+    const running = Boolean(ai.ollama && ai.ollama.state === "running");
+    runOllama.textContent = running ? "Ollama is running" : "Run Ollama";
+    runOllama.disabled = running;
+  }
+  const runWebui = $("ai-run-webui");
+  if (runWebui) {
+    const running = Boolean(ai.openWebui && ai.openWebui.state === "running");
+    const booting = Boolean(ai.openWebui && ai.openWebui.starting);
+    runWebui.textContent = booting ? "Open WebUI is starting…" : (running ? "Open WebUI is running" : "Run Open WebUI");
+    runWebui.disabled = running;
+    if (booting) armWebuiWait();
+  }
+  if (payload.aiChat) {
+    aiChatBusy = false;
+    const send = $("ai-chat-send");
+    if (send) send.disabled = false;
+    const chatStatus = $("ai-chat-status");
+    if (payload.ok === false) {
+      if (chatStatus) chatStatus.textContent = payload.error || "The model did not answer.";
+    } else if (payload.aiReply && payload.aiReply.text) {
+      if (chatStatus) chatStatus.textContent = "";
+      const where = payload.aiReply.where ? ` (${payload.aiReply.where})` : "";
+      appendAiChat("model", `${payload.aiReply.model || "Model"}${where}: ${payload.aiReply.text}`);
+    }
+  }
+  const library = $("ai-library-link");
+  if (library) library.setAttribute("href", (ai.libraryUrl || "https://ollama.com/library").trim());
+  maybeToast(payload);
+  if (payload.ok !== false) {
+    if (status && payload.notice) status.textContent = "";
+    if (error && !ai.modelsError) error.textContent = "";
+  }
+  const pull = payload.aiPull;
+  if (Object.prototype.hasOwnProperty.call(payload, "aiPull")) {
+    const active = payload.ok !== false && pull && pull.status && !payload.notice;
+    setProgress("ai-pull-bar", "ai-pull-bar-fill", "ai-pull-progress", active ? pull : null);
+  }
+  // Container refreshes and pull ticks do not re-read Ollama. Replacing the
+  // catalog or the installed list from those payloads clears DeepSeek after
+  // a download that already finished.
+  if (!ai.modelsListed) return;
+  paintAiChatModels(ai);
+  paintAiCatalog(ai);
+  const models = Array.isArray(ai.models) ? ai.models : [];
+  const empty = $("ai-models-empty");
+  const list = $("ai-model-list");
+  const installedBlurb = $("ai-group-installed-blurb");
+  if (installedBlurb) {
+    const ollamaState = ai.ollama && ai.ollama.state;
+    if (ollamaState !== "running") installedBlurb.textContent = "Ollama is not running.";
+    else if (ai.modelsError) installedBlurb.textContent = "The model list did not load.";
+    else if (models.length === 1) installedBlurb.textContent = "1 model downloaded.";
+    else if (models.length) installedBlurb.textContent = `${models.length} models downloaded.`;
+    else installedBlurb.textContent = "Nothing downloaded yet.";
+  }
+  if (empty) {
+    const ollamaState = ai.ollama && ai.ollama.state;
+    const waiting = ollamaState !== "running";
+    empty.hidden = models.length > 0 && !waiting && !ai.modelsError;
+    empty.classList.remove("is-loading");
+    empty.classList.toggle("is-error", Boolean(ai.modelsError) && waiting === false);
+    if (waiting) empty.textContent = "Ollama is not running yet, so installed models cannot be listed. Press Run Ollama above. It will also appear in Containers and Images.";
+    else if (ai.modelsError) empty.textContent = ai.modelsError;
+    else empty.textContent = "No models installed yet. Press Pull on a model in the library, or type a name from ollama.com/library.";
+  }
+  if (list) {
+    list.replaceChildren();
+    for (const item of models) {
+      if (!item || !item.name) continue;
+      const li = document.createElement("li");
+      const name = document.createElement("span");
+      name.className = "media-name";
+      name.textContent = item.name;
+      const meta = document.createElement("span");
+      meta.className = "media-size";
+      const fit = item.fit === "fits" ? "fits GPU" : item.fit === "tight" ? "tight on GPU" : item.fit === "over" ? "needs more VRAM" : "CPU";
+      meta.textContent = [item.sizeLabel, item.parameter, fit].filter(Boolean).join(" · ");
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "tiny";
+      remove.textContent = "Delete";
+      remove.addEventListener("click", () => {
+        if (!window.confirm(`Delete model ${item.name}? This removes the downloaded files.`)) return;
+        desktopCommand(`containers:ai-delete:${item.name}`);
+      });
+      li.append(name, meta, remove);
+      list.append(li);
+    }
+  }
+}
+
+function bindLocalAi() {
+  const bindAiRun = (id, kind) => {
+    const button = $(id);
+    if (!button) return;
+    button.addEventListener("click", () => {
+      const status = $("ai-status");
+      if (status) status.textContent = kind === "hog-ollama" ? "Starting Ollama…" : "Starting Open WebUI…";
+      runAiPreset(kind);
+    });
+  };
+  bindAiRun("ai-run-ollama", "hog-ollama");
+  bindAiRun("ai-run-webui", "hog-open-webui");
+  const shareTailnet = $("ai-tailnet-share");
+  if (shareTailnet) {
+    shareTailnet.addEventListener("click", () => {
+      const status = $("ai-status");
+      if (status) status.textContent = "Sharing the API on your tailnet…";
+      desktopCommand("containers:ai-tailnet-share");
+    });
+  }
+  const stopTailnet = $("ai-tailnet-stop");
+  if (stopTailnet) {
+    stopTailnet.addEventListener("click", () => {
+      const status = $("ai-status");
+      if (status) status.textContent = "Stopping tailnet sharing…";
+      desktopCommand("containers:ai-tailnet-stop");
+    });
+  }
+  const copyTailnet = $("ai-tailnet-copy");
+  if (copyTailnet) {
+    copyTailnet.addEventListener("click", async () => {
+      const url = copyTailnet.dataset.url || "";
+      if (!url.startsWith("http://100.")) return;
+      try {
+        await navigator.clipboard.writeText(url);
+        copyTailnet.textContent = "Copied";
+        setTimeout(() => { copyTailnet.textContent = "Copy API address"; }, 1200);
+      } catch {
+        copyTailnet.textContent = url;
+      }
+    });
+  }
+  const ask = $("ai-chat-send");
+  if (ask) {
+    ask.addEventListener("click", () => {
+      if (aiChatBusy) return;
+      const model = ($("ai-chat-model")?.value || "").trim().toLowerCase();
+      const prompt = ($("ai-chat-input")?.value || "").trim();
+      const host = ($("ai-chat-host")?.value || "").trim();
+      const chatStatus = $("ai-chat-status");
+      if (!MODEL_NAME_RE.test(model) || model.length > 80 || model.includes("..")) {
+        if (chatStatus) chatStatus.textContent = "Use a model name like qwen2.5-coder:14b.";
+        return;
+      }
+      if (!prompt || prompt.length > 4000) {
+        if (chatStatus) chatStatus.textContent = "Write a question of 4000 characters or less.";
+        return;
+      }
+      aiChatBusy = true;
+      ask.disabled = true;
+      if (chatStatus) chatStatus.textContent = host ? "Asking that computer…" : "Asking…";
+      appendAiChat("user", prompt);
+      const input = $("ai-chat-input");
+      if (input) input.value = "";
+      desktopCommand(`containers:ai-chat:${JSON.stringify({ model, prompt, host })}`);
+    });
+  }
+  const openWebui = $("ai-open-webui");
+  if (openWebui) {
+    openWebui.addEventListener("click", () => {
+      const url = openWebui.dataset.url || "";
+      if (!url.startsWith("http://127.0.0.1:")) return;
+      createTab();
+      openUrl(url);
+    });
+  }
+  const copyWebui = $("ai-copy-webui");
+  if (copyWebui) {
+    copyWebui.addEventListener("click", async () => {
+      const url = copyWebui.dataset.url || "";
+      if (!url) return;
+      try {
+        await navigator.clipboard.writeText(url);
+        copyWebui.textContent = "Copied";
+        setTimeout(() => { copyWebui.textContent = "Copy phone address"; }, 1200);
+      } catch {
+        copyWebui.textContent = url;
+      }
+    });
+  }
+  const pullForm = $("ai-pull-form");
+  if (pullForm) {
+    pullForm.addEventListener("submit", (event) => {
+      event.preventDefault();
+      startAiPull(($("ai-pull-name")?.value || "").trim().toLowerCase());
+    });
+  }
+  const libraryLink = $("ai-library-link");
+  if (libraryLink) {
+    libraryLink.addEventListener("click", (event) => {
+      event.preventDefault();
+      openOllamaLibrary(libraryLink.getAttribute("href") || "https://ollama.com/library");
+    });
+  }
+  const bindEditorDownload = (id) => {
+    const link = $(id);
+    if (!link) return;
+    link.addEventListener("click", (event) => {
+      event.preventDefault();
+      openVscodeDownload(link.getAttribute("href") || "https://code.visualstudio.com/");
+    });
+  };
+  bindEditorDownload("ai-editor-get");
+  bindEditorDownload("ai-editor-download-link");
+  const editorMenuBtn = $("ai-editor-menu-btn");
+  const editorMenu = $("ai-editor-menu");
+  if (editorMenuBtn && editorMenu) {
+    editorMenuBtn.addEventListener("click", (event) => {
+      event.stopPropagation();
+      const willOpen = editorMenu.hidden;
+      closeKebabs();
+      editorMenu.hidden = !willOpen;
+      editorMenuBtn.setAttribute("aria-expanded", willOpen ? "true" : "false");
+    });
+  }
+  const editorDownload = $("ai-editor-download");
+  if (editorDownload) {
+    editorDownload.addEventListener("click", () => {
+      closeKebabs();
+      openVscodeDownload(($("ai-editor-download-link")?.getAttribute("href")) || "https://code.visualstudio.com/");
+    });
+  }
+  const startEditorInstall = () => {
+    const install = $("ai-editor-install");
+    if (install) {
+      install.disabled = true;
+      install.textContent = "Installing Continue…";
+    }
+    desktopCommand("containers:ai-editor-install");
+  };
+  const editorInstall = $("ai-editor-install");
+  if (editorInstall) editorInstall.addEventListener("click", startEditorInstall);
+  const editorReinstall = $("ai-editor-reinstall");
+  if (editorReinstall) {
+    editorReinstall.addEventListener("click", () => {
+      closeKebabs();
+      startEditorInstall();
+    });
+  }
+  const editorConnect = $("ai-editor-connect");
+  if (editorConnect) {
+    editorConnect.addEventListener("click", () => {
+      editorConnect.disabled = true;
+      desktopCommand("containers:ai-editor-connect");
+    });
+  }
+  const editorPull = $("ai-editor-pull");
+  if (editorPull) {
+    editorPull.addEventListener("click", () => {
+      editorPull.disabled = true;
+      desktopCommand("containers:ai-editor-pull");
+    });
+  }
+  const codeModel = $("ai-code-model");
+  if (codeModel) codeModel.addEventListener("change", () => { codeModel.dataset.dirty = "1"; });
+  const codeFolder = $("ai-code-folder");
+  const sendCodeFolder = () => {
+    if (!codeFolder) return;
+    const value = codeFolder.value.trim();
+    if (!value || /[\n\r\0]/.test(value)) return;
+    codeFolder.dataset.dirty = "";
+    desktopCommand(`containers:ai-code-folder:${value}`);
+  };
+  if (codeFolder) {
+    codeFolder.addEventListener("input", () => { codeFolder.dataset.dirty = "1"; });
+    codeFolder.addEventListener("change", sendCodeFolder);
+    codeFolder.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        sendCodeFolder();
+      }
+    });
+  }
+  const codeBrowse = $("ai-code-browse");
+  if (codeBrowse) {
+    codeBrowse.addEventListener("click", () => {
+      const current = (codeFolder && codeFolder.value.trim()) || "";
+      if (codeFolder) codeFolder.dataset.dirty = "";
+      desktopCommand(`containers:ai-code-pick:${/[\n\r\0]/.test(current) ? "" : current}`);
+    });
+  }
+  const codeStart = $("ai-code-start");
+  if (codeStart) {
+    codeStart.addEventListener("click", () => {
+      const command = codeChatStartCommand(codeModel ? codeModel.value : "", codeFolder ? codeFolder.value : "");
+      const error = $("ai-error");
+      if (!command) {
+        if (error) error.textContent = "Pick a model and a project folder inside your home folder first.";
+        return;
+      }
+      codeChatBusy = true;
+      codeStart.disabled = true;
+      codeStart.textContent = "Starting…";
+      if (codeModel) codeModel.dataset.dirty = "";
+      if (codeFolder) codeFolder.dataset.dirty = "";
+      const status = $("ai-status");
+      if (status) status.textContent = "Starting Code chat. The first start downloads the Aider image, which takes a while.";
+      desktopCommand(command);
+    });
+  }
+  const codeStop = $("ai-code-stop");
+  if (codeStop) {
+    codeStop.addEventListener("click", () => {
+      codeStop.disabled = true;
+      desktopCommand("containers:ai-code-stop");
+    });
+  }
+  const codeOpen = $("ai-code-open");
+  if (codeOpen) {
+    codeOpen.addEventListener("click", () => {
+      const url = codeChatUrl(codeOpen.dataset.url || "");
+      if (!url) return;
+      createTab();
+      openUrl(url);
+    });
+  }
 }
 
 const SERVICE_LINK_KINDS = ["local", "lan", "tailnet"];
@@ -5155,6 +5956,7 @@ function renderContainers(payload) {
   const list = $("container-list");
   const error = $("container-error");
   if (!list || !error || !payload) return;
+  if (payload.ai) paintAi(payload);
   if (Object.prototype.hasOwnProperty.call(payload, "currentVersion")
       && !Array.isArray(payload.items)
       && !Array.isArray(payload.shares)
@@ -5362,6 +6164,14 @@ function renderContainers(payload) {
             if (extra.runtime !== "engine") {
               extra.sysctls = ["net.ipv4.ip_forward=1", "net.ipv4.conf.all.src_valid_mark=1", "net.ipv6.conf.all.forwarding=1"];
             }
+          } else if (item.name === "hog-ollama" || item.name === "hog-open-webui") {
+            extra.command = [];
+            extra.runtime = item.runtime === "engine" ? "engine" : "desktop";
+            extra.network = "hog-ai";
+            extra.ports = item.name === "hog-ollama"
+              ? [{ bind: "127.0.0.1", host: "11434", dest: "11434", proto: "tcp" }]
+              : [{ bind: "127.0.0.1", host: "3000", dest: "8080", proto: "tcp" }];
+            if (item.name === "hog-open-webui") extra.env = ["OLLAMA_BASE_URL=http://hog-ollama:11434"];
           } else if (item.runtime) {
             extra.runtime = item.runtime;
           }
@@ -8312,6 +9122,7 @@ function bind() {
   bindFilesSettings();
   bindSambaCard();
   bindBzminerPanel();
+  bindLocalAi();
   restoreAccordions();
   document.querySelectorAll("[data-launch]").forEach((button) => {
     button.addEventListener("click", () => {

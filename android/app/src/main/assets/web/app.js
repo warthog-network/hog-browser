@@ -458,7 +458,7 @@ function paintContainers(data) {
         running ? null : el("button", { class: "primary", type: "button", text: "Start", onclick: act("start") }),
         running ? el("button", { class: "ghost", type: "button", text: "Restart", onclick: act("restart") }) : null,
         running && item.name !== "tailscale" ? el("button", { class: "danger", type: "button", text: "Stop", onclick: (e) => confirmSheet(`Stop ${item.name} on ${hogLabel()}?`, "Stop", () => act("stop")(e)) }) : null),
-      item.name === "tailscale" ? el("p", { class: "note", text: "This row is Tailscale on the computer. Stop that one there. The switch above turns Tailscale on and off on this phone." }) : null,
+      item.name === "tailscale" ? el("p", { class: "note", text: "Leave this running. The phone reaches this computer through it." }) : null,
       links.length ? el("div", { class: "ct-links" }, links.map((l) => el("button", { class: "chip", type: "button", text: `${l.label} :${l.port}`, onclick: () => openUrl(l.url) }))) : null));
   }
 }
@@ -560,14 +560,18 @@ async function nodeAct(which) {
   }
 }
 
-function miningStats(m) {
-  return el("div", { class: "stats" },
-    stat("Hashrate", formatHashrate(m.hashrate), "gold"),
+function statRow(m) {
+  return [
     stat("Shares", m.shares),
     stat("Blocks", m.blocks, "gold"),
     stat("Rejected", m.rejected),
     stat("Stale", m.stale),
-    stat("Miners", m.miners, "blue"));
+    stat("Miners", m.miners, "blue"),
+  ];
+}
+
+function miningStats(m) {
+  return el("div", { class: "stats" }, stat("Hashrate", formatHashrate(m.hashrate), "gold"), ...statRow(m));
 }
 
 function paintMining(m) {
@@ -608,7 +612,9 @@ function paintMining(m) {
       el("div", { class: "ct-head" },
         el("span", { class: "ct-name", text: w.worker || "(no name)" }),
         el("span", { class: `badge ${online ? "running" : ""}`, text: online ? "online" : "offline" })),
-      el("div", { class: "ct-meta", text: `${formatHashrate(rigHashrate(m, w))} · ${shown(w.shares)} shares · ${shown(w.blocks)} blocks · ${shown(w.rejected)} rejected · ${shown(w.stale)} stale${w.lastShareAt ? ` · ${ago(w.lastShareAt)}` : ""}` })));
+      el("div", { class: "ct-meta" },
+        el("b", { text: formatHashrate(rigHashrate(m, w)) }),
+        el("span", { text: `${shown(w.shares)} shares · ${shown(w.blocks)} blocks · ${shown(w.rejected)} rejected · ${shown(w.stale)} stale${w.lastShareAt ? ` · ${ago(w.lastShareAt)}` : ""}` }))));
   }
 }
 
@@ -806,10 +812,10 @@ function paintHome() {
     nodeActions(mining));
   const state = !mining ? "Waiting for this hog." : mining.localMiner === "running" ? `BzMiner is running on ${where}.` : mining.localMiner === "missing" ? (mining.localMinerError || `Hog could not find BzMiner on ${where}.`) : `BzMiner is off on ${where}.`;
   $("home-mining").replaceChildren(
-    el("p", { class: "sheet-title", text: "Mining" }),
-    el("p", { text: state }),
-    mining ? miningStats(mining) : null,
-    el("p", { class: "note", text: "Today — · This week —. Hog does not keep a block log on the phone yet." }));
+    mining ? el("div", { class: "hero-rate" }, stat("Hashrate", formatHashrate(mining.hashrate), "gold")) : null,
+    el("p", { class: "hero-state", text: state }),
+    mining ? el("div", { class: "stats" }, ...statRow(mining)) : null,
+    mining ? el("p", { class: "note", text: "Today — · This week —. Hog does not keep a block log on the phone yet." }) : null);
   const services = $("home-services");
   services.replaceChildren();
   const items = lastContainers && Array.isArray(lastContainers.items) ? lastContainers.items : null;
@@ -820,8 +826,10 @@ function paintHome() {
   const jellyfin = items.find((item) => item.name === "jellyfin");
   const running = items.filter((item) => item.state === "running").length;
   services.append(el("button", { class: "card", type: "button", onclick: () => go("services") },
-    el("p", { class: "sheet-title", text: "Services" }),
-    el("p", { class: "note", text: `Jellyfin ${jellyfin ? jellyfin.state : "not set up"} · ${running} running · ${fetchedNote()}` })));
+    el("span", { class: "row-main" },
+      el("p", { class: "sheet-title", text: "Services" }),
+      el("p", { class: "note", text: `Jellyfin ${jellyfin ? jellyfin.state : "not set up"} · ${running} running · ${fetchedNote()}` })),
+    el("span", { class: "chev", "aria-hidden": "true", text: "›" })));
 }
 
 async function miningAct(action) {
@@ -1025,7 +1033,7 @@ function showViewerItem() {
   const stage = $("viewer-stage");
   const name = $("viewer-name");
   if (!item || !stage || !name) return;
-  name.textContent = item.name;
+  name.textContent = viewer.items.length > 1 ? `${item.name} · ${viewer.index + 1} of ${viewer.items.length}` : item.name;
   const back = $("viewer-back");
   const forward = $("viewer-forward");
   if (back) back.disabled = viewer.index <= 0;
@@ -1217,7 +1225,7 @@ function paintLoadingMachine() {
   const sync = $("home-sync");
   if (sync) sync.replaceChildren(el("p", { class: "sheet-title", text: "Node" }), el("p", { class: "note", text: line }));
   const mining = $("home-mining");
-  if (mining) mining.replaceChildren(el("p", { class: "sheet-title", text: "Mining" }), el("p", { class: "note", text: line }));
+  if (mining) mining.replaceChildren(el("p", { class: "hero-state", text: line }));
   const services = $("home-services");
   if (services) services.replaceChildren();
   const node = $("mining-node");
@@ -1323,9 +1331,14 @@ function hogSheet() {
     el("p", { class: "sheet-sub", text: "Tap a computer to show it on this phone. That does not change where miners mine." }),
     rows.length ? el("div", { class: "hog-list" }, rows) : el("p", { class: "note", text: "No computers paired yet." }),
     el("div", { class: "sheet-actions" },
-      el("button", { class: "primary wide", type: "button", text: "Add a machine", onclick: () => { closeSheet(); showPair("", true); } }),
-      el("button", { class: "ghost", type: "button", text: "This computer", onclick: hogDetail }),
-      el("button", { class: "ghost", type: "button", text: "Settings", onclick: settingsSheet })));
+      el("button", { class: "primary wide", type: "button", text: "Add a machine", onclick: () => { closeSheet(); showPair("", true); } })),
+    el("div", { class: "sheet-links" },
+      el("button", { class: "sheet-link", type: "button", onclick: hogDetail },
+        el("b", { text: hogLabel() }),
+        el("span", { text: "Start files, or forget this computer on the phone" })),
+      el("button", { class: "sheet-link", type: "button", onclick: settingsSheet },
+        el("b", { text: "This phone" }),
+        el("span", { text: "Name, app version, and paired computers" }))));
 }
 
 function hogDetail() {

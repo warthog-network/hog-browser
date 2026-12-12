@@ -603,16 +603,27 @@ class SettingsUiTest(unittest.TestCase):
             self.assertIn(f'id="settings-{page}"', html)
         self.assertNotIn('data-settings="ai"', html)
         self.assertNotIn('id="settings-ai"', html)
+        self.assertIn('id="ai-panel"', html)
+        self.assertIn('id="ai-fold-tailnet"', html)
+        self.assertIn('id="ai-chat-send"', html)
+        self.assertIn('id="ai-tailnet-share"', html)
+        self.assertIn('id="wallet-edge-label">AI<', html)
+        self.assertIn("function paintAi", app)
+        self.assertIn("function bindLocalAi", app)
+        self.assertIn("containers:ai-models", app)
+        self.assertIn("containers:ai-tailnet-share", app)
+        self.assertIn("containers:ai-chat:", app)
+        self.assertIn("hog-ai", app)
+        self.assertIn("ai-models", hog)
+        self.assertIn(".ai-panel", css)
+        self.assertIn(".ai-catalog", css)
+        self.assertIn(".ai-fold", css)
+        self.assertIn("ai-tailnet-share", hog)
         self.assertIn('const SETTINGS_SECTIONS = ["general", "files", "containers", "networks", "tailscale", "mining"];', app)
-        # Old links to the AI page land on Containers instead of a blank pane.
+        # Unknown settings links still land on Containers.
         self.assertIn('return SETTINGS_SECTIONS.includes(page) ? page : "containers";', app)
         self.assertLess(html.find('id="hog-update-card"'), html.find('id="settings-files"'))
         self.assertNotIn('id="hog-update-card"', html.split('id="settings-files"', 1)[1].split('id="settings-containers"', 1)[0])
-        for text in (html, app, css, hog):
-            for word in ("ollama", "open-webui", "aider", "ai-code", "ai-editor", "ai-pull", "continue.continue", "visualstudio"):
-                self.assertNotIn(word, text.lower(), word)
-        self.assertNotIn("hog-ai", app)
-        self.assertNotIn("hog-ai", hog)
         self.assertIn("function showToast", app)
         self.assertIn("restoreAccordions", app)
         self.assertIn("function pruneAccordions", app)
@@ -628,6 +639,7 @@ class SettingsUiTest(unittest.TestCase):
         toolbox = html.split('class="toolbox"', 1)[1].split("</div>", 2)[0]
         self.assertNotIn("AI", toolbox)
         self.assertIn("## Container links", readme)
+        self.assertIn("## Local models", readme)
         self.assertNotIn("## Local AI box", readme)
 
     def test_container_links_are_wired(self):

@@ -107,7 +107,9 @@ Every running container with a published TCP port shows its addresses under its 
 
 Click an address to open it in a new Hog tab, or press **Copy**. Ports that are not web pages (SSH, databases, WireGuard) get no link.
 
-Earlier versions had an AI page (Ollama, Open WebUI, Continue, and an Aider Code chat). It was removed in 0.1.20. Hog leaves any `hog-ollama`, `hog-open-webui`, or `hog-aider` containers, their images and volumes, and `~/.continue` alone; remove them from the container ⋯ menu or with `docker rm` and `docker volume rm` if you no longer want them.
+## Local models
+
+The right-edge tab is the local AI panel. It runs Ollama (`hog-ollama`, `ollama/ollama`) and Open WebUI (`hog-open-webui`) on the `hog-ai` network. Their ports stay on `127.0.0.1`. Open WebUI can be served to your phone over Tailscale. The same panel installs the Continue extension for Visual Studio Code or VSCodium, and it can start an Aider code chat (`hog-aider`) on a project folder inside your home directory. Hog prefers Docker Engine for Ollama and uses the NVIDIA GPU when the container toolkit is ready. Settings has no separate AI page. Existing model volumes and `~/.continue` are reused.
 
 ## Jellyfin on your home network (TVs without Tailscale)
 

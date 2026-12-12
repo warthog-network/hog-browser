@@ -10,7 +10,7 @@ function publishSpec(port) {
 
 function imageBringsCommand(image) {
   const text = String(image || "").toLowerCase();
-  return text.includes("wireguard") || text.includes("tailscale") || text.includes("cartesi") || text.includes("jellyfin");
+  return text.includes("wireguard") || text.includes("tailscale") || text.includes("cartesi") || text.includes("jellyfin") || text.includes("ollama") || text.includes("open-webui");
 }
 
 function allowedLaunchNetwork(name, image, network) {
@@ -18,6 +18,10 @@ function allowedLaunchNetwork(name, image, network) {
   const img = String(image || "").toLowerCase();
   if (network === "hog-tailscale" || network === "host") {
     return name === "tailscale" && img.includes("tailscale");
+  }
+  if (network === "hog-ai") {
+    return (name === "hog-ollama" && img.startsWith("ollama/ollama"))
+      || (name === "hog-open-webui" && img.includes("open-webui/open-webui"));
   }
   return false;
 }
@@ -87,7 +91,7 @@ function readLaunch(text) {
     }
     if (token === "--network" || token === "--net") {
       const value = tokens[index + 1];
-      if ((value !== "hog-tailscale" && value !== "host") || network) return null;
+      if ((value !== "hog-tailscale" && value !== "host" && value !== "hog-ai") || network) return null;
       network = value;
       index += 2;
       continue;
@@ -188,8 +192,14 @@ test("network names and CIDR values are validated", () => {
   assert.equal(validCidr("172.28.0.0/99"), false);
 });
 
-test("readLaunch only allows Tailscale's own networks", () => {
+test("readLaunch allows hog-ai only for Ollama and Open WebUI", () => {
   assert.equal(readLaunch("docker run -d --name ubuntu --network hog-ai ubuntu:24.04 sleep infinity"), null);
-  assert.equal(readLaunch("docker run -d --name hog-ollama --network hog-ai ollama/ollama:latest"), null);
+  assert.equal(readLaunch("docker run -d --name hog-ollama --network hog-ai ubuntu:24.04"), null);
+  const ollama = readLaunch("docker run -d --name hog-ollama --network hog-ai ollama/ollama:latest");
+  assert.equal(ollama.network, "hog-ai");
+  assert.deepEqual(ollama.command, []);
+  const webui = readLaunch("docker run -d --name hog-open-webui --network hog-ai ghcr.io/open-webui/open-webui:main");
+  assert.equal(webui.network, "hog-ai");
+  assert.deepEqual(webui.command, []);
   assert.equal(readLaunch("docker run -d --name ubuntu --network host ubuntu:24.04 sleep infinity"), null);
 });
