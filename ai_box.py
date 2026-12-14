@@ -903,11 +903,30 @@ class LocalAi:
         return self.publish_port(port, kind="https")
 
     def openwebui_phone_url(self, ip=None, port=None):
-        ip = ip or self.tailscale_ipv4()
+        # The Tailscale certificate is for the MagicDNS name. https://100.x:port
+        # fails the handshake, and a browser that is handed the bare name uses
+        # http and gets a 400 from the https serve.
         port = int(port or self.openwebui_host_port() or 0)
-        if not ip or not port:
+        if not port:
             return ""
-        return f"https://{ip}:{port}"
+        host = ""
+        try:
+            name, live = self.tailscale_dns()
+        except Exception:
+            name, live = "", False
+        name = str(name or "").strip().rstrip(".").lower()
+        if live and name.endswith(".ts.net") and " " not in name and "/" not in name and len(name) <= 253:
+            host = name
+        if not host:
+            host = str(ip or "").strip()
+        if not host:
+            try:
+                host = self.tailscale_ipv4()
+            except Exception:
+                host = ""
+        if not host:
+            return ""
+        return f"https://{host}:{port}"
 
     def openwebui_http_ready(self, port):
         try:
@@ -959,7 +978,7 @@ class LocalAi:
         return payload
 
     def share_ai_tailnet(self):
-        rows = self.items() if self.docker_running() else self._offline_items()
+        rows = self.container_rows()
         ollama = self._item_state(OLLAMA_NAME, rows)
         if ollama.get("state") != "running":
             return self._ai_payload(False, "Start Ollama first. Sharing publishes the runner already on this computer.")
@@ -1072,6 +1091,48 @@ class LocalAi:
         payload["aiReply"] = {"model": model, "text": text, "where": shown}
         return payload
 
+    def phone_ai_status(self):
+        """What the paired phone may see: whether Ollama is up, and chat model names."""
+        rows = self.container_rows()
+        running = self._item_state(OLLAMA_NAME, rows).get("state") == "running"
+        models = []
+        error = ""
+        if not running:
+            error = "Start Ollama on the computer."
+        else:
+            installed, model_error = self.list_ai_models()
+            if model_error:
+                error = str(model_error)[:300]
+            else:
+                for row in installed:
+                    name = str((row or {}).get("name") or "")
+                    if name and "embed" not in name and name not in models:
+                        models.append(name)
+        return {"ok": True, "running": running, "models": models[:40], "error": error, "model": "", "text": ""}
+
+    def phone_ai_ask(self, raw):
+        """Ask the model on this computer. A host in the body is ignored."""
+        try:
+            body = json.loads(str(raw or "")) if str(raw or "").lstrip().startswith("{") else {}
+        except json.JSONDecodeError:
+            body = {}
+        if not isinstance(body, dict):
+            body = {}
+        payload = self.ask_ai(json.dumps({
+            "model": str(body.get("model") or ""),
+            "prompt": str(body.get("prompt") or ""),
+        }))
+        reply = payload.get("aiReply") if isinstance(payload.get("aiReply"), dict) else {}
+        text = str(reply.get("text") or "")
+        return {
+            "ok": payload.get("ok") is True and bool(text),
+            "running": True,
+            "models": [],
+            "error": "" if text else str(payload.get("error") or "The model did not answer.")[:300],
+            "model": str(reply.get("model") or "")[:80],
+            "text": text[:6000],
+        }
+
     def _ollama_base_url(self):
         port = self.ollama_host_port()
         if not port:
@@ -1157,7 +1218,7 @@ class LocalAi:
 
     def ai_status_fields(self, models=False, items=None):
         _bind_guard_names()
-        rows = items if items is not None else (self.items() if self.docker_running() else self._offline_items())
+        rows = items if items is not None else self.container_rows()
         ollama = self._item_state(OLLAMA_NAME, rows)
         webui = self._item_state(OPENWEBUI_NAME, rows)
         gpu = self.ai_gpu_fields()
@@ -1675,7 +1736,7 @@ class LocalAi:
         if folder is None:
             return self._code_payload(False, error)
         self.write_code_state(folder=str(folder), model=model)
-        rows = self.items() if self.docker_running() else self._offline_items()
+        rows = self.container_rows()
         ollama = self._item_state(OLLAMA_NAME, rows)
         if ollama.get("state") != "running":
             return self._code_payload(False, "Start Ollama first. Press Run Ollama on this page.")

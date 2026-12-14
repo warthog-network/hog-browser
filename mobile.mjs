@@ -423,9 +423,11 @@ function bzminerPhoneFields(raw) {
  * @param {{ state: ReturnType<typeof createMobileState>, files: any, mining: () => any,
  *   miningAction?: (action: "start" | "stop" | "launcher", extra?: { pool?: string, op?: string, id?: string, name?: string, script?: string }) => Promise<any>,
  *   nodeAction?: (action: "start" | "stop") => Promise<any>,
- *   containers: (action: string, name?: string) => Promise<any>, info?: () => any }} deps
+ *   containers: (action: string, name?: string) => Promise<any>,
+ *   ai?: (action: "status" | "ask", body?: { model?: string, prompt?: string }) => Promise<any>,
+ *   info?: () => any }} deps
  */
-export function createMobileApi({ state, files, mining, prepareMining, miningAction, nodeAction, containers, info = () => ({}) }) {
+export function createMobileApi({ state, files, mining, prepareMining, miningAction, nodeAction, containers, ai, info = () => ({}) }) {
   return async function handle(req, res) {
     const problem = mobileRequestProblem(req);
     if (problem === "peer") {
@@ -507,6 +509,18 @@ export function createMobileApi({ state, files, mining, prepareMining, miningAct
           return sendJson(res, 200, { ...view, ok: false, error: String(status.error || view.localMinerError || "Could not change the miner.").slice(0, 300) });
         }
         return sendJson(res, 200, view);
+      }
+      if (route === "ai" && method === "GET") {
+        if (typeof ai !== "function") return sendJson(res, 404, { ok: false, error: "Not available from the phone." });
+        return sendJson(res, 200, await ai("status"));
+      }
+      if (route === "ai" && method === "POST") {
+        if (typeof ai !== "function") return sendJson(res, 404, { ok: false, error: "Not available from the phone." });
+        const body = await readJson(req, 8_000);
+        return sendJson(res, 200, await ai("ask", {
+          model: String(body.model || "").slice(0, 80),
+          prompt: String(body.prompt || "").slice(0, 4000),
+        }));
       }
       if (route === "containers" && method === "GET") return sendJson(res, 200, await containers("list"));
       if (route === "containers" && method === "POST") {

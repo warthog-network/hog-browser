@@ -81,6 +81,19 @@
     <section id="tab-services" class="tab" data-tab="services" hidden>
       <div class="tab-head"><h2>Services</h2><button class="ghost" data-refresh="services" type="button">Refresh</button></div>
       <div id="phone-tailscale"></div>
+      <div class="card" id="ai-card">
+        <p id="ai-state" class="big-state">Checking models…</p>
+        <p id="ai-note" class="note">Asks a model on this computer. The phone has to be on Tailscale.</p>
+        <label>Model
+          <select id="ai-model"></select>
+        </label>
+        <label>Question
+          <textarea id="ai-prompt" rows="3" maxlength="4000" placeholder="Ask this computer"></textarea>
+        </label>
+        <button id="ai-ask" class="primary big" type="button">Ask</button>
+        <p id="ai-error" class="note" role="status"></p>
+        <p id="ai-reply" class="note"></p>
+      </div>
       <div class="card jelly">
         <div class="jelly-mark" aria-hidden="true"></div>
         <p id="jelly-state" class="big-state">Checking…</p>

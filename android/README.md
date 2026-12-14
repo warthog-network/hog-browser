@@ -1,7 +1,7 @@
 # Hog phone app (Android)
 
 A small companion app for hog over Tailscale: container status and
-start/stop/restart, Jellyfin, mining stats, start/stop of this computer's
+start/stop/restart, a chat with the models on that computer, Jellyfin, mining stats, start/stop of this computer's
 BzMiner (`start_warthog.sh`), and Files. One phone pairs up to 8 computers.
 Tap the hog name at the top to switch which computer start and stop talk to.
 Switching computers clears the previous computer's folders, mining numbers,

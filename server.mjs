@@ -150,6 +150,55 @@ export function mobileContainers(action, name = "", { python = process.env.HOG_P
   });
 }
 
+function phoneAiView(payload) {
+  const raw = payload && typeof payload === "object" ? payload : {};
+  const models = [];
+  for (const name of Array.isArray(raw.models) ? raw.models : []) {
+    const text = String(name || "").slice(0, 80);
+    if (text && !text.includes("embed") && !models.includes(text)) models.push(text);
+  }
+  return {
+    ok: raw.ok === true,
+    running: Boolean(raw.running),
+    models: models.slice(0, 40),
+    error: String(raw.error || "").slice(0, 300),
+    model: String(raw.model || "").slice(0, 80),
+    text: String(raw.text || "").slice(0, 6000),
+  };
+}
+
+/** Model list and one question for the phone. The model is the one on this computer. */
+export function mobileAi(action, body = {}, { python = process.env.HOG_PYTHON || "python3", timeoutMs = 130_000 } = {}) {
+  const ask = action === "ask";
+  return new Promise((resolve) => {
+    const child = execFile(python, [join(APP_ROOT, "mobile_ai.py"), ask ? "ask" : "status"], {
+      cwd: APP_ROOT,
+      timeout: timeoutMs,
+      maxBuffer: 2_000_000,
+      env: { ...process.env, HOG_DATA: HOG_DATA_DIR },
+    }, (error, stdout) => {
+      try {
+        const payload = JSON.parse(String(stdout || "").trim().split("\n").pop() || "{}");
+        if (payload && typeof payload === "object" && typeof payload.ok === "boolean") {
+          resolve(phoneAiView(payload));
+          return;
+        }
+      } catch {
+        // fall through
+      }
+      resolve(phoneAiView({
+        ok: false,
+        error: error?.killed ? "The model took too long." : "AI chat is not available right now.",
+      }));
+    });
+    if (ask) {
+      const model = String(body.model || "").slice(0, 80);
+      const prompt = String(body.prompt || "").slice(0, 4000);
+      child.stdin.end(JSON.stringify({ model, prompt }));
+    }
+  });
+}
+
 function mobileHogInfo() {
   const ipv4 = tailnetAddresses().find((a) => a.family === 4)?.address || "";
   if (ipv4) refreshTailnetName(ipv4);
@@ -167,6 +216,7 @@ const MOBILE_API = createMobileApi({
   miningAction: (action, extra) => mobileMiningAction(action, extra),
   nodeAction: (action) => mobileNodeAction(action),
   containers: (action, name) => mobileContainers(action, name),
+  ai: (action, body) => mobileAi(action, body),
   info: mobileHogInfo,
 });
 const MOBILE_LISTENER = createMobileListener({ handler: MOBILE_API, findTailnet: process.env.HOG_MOBILE_NO_TAILNET === "1" ? () => [] : tailnetAddresses });

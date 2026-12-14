@@ -3053,6 +3053,95 @@ class LocalAiPanelTest(unittest.TestCase):
             self.assertIn("ai", refused)
             self.assertTrue(hasattr(guard, "start_code_chat"))
 
+    def test_code_chat_start_sees_engine_ollama_when_desktop_is_down(self):
+        # The page lists hog-ollama from the Engine socket when the current
+        # context is a stopped Docker Desktop. Start has to use those rows.
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            data = root / "data"
+            home = root / "home"
+            project = home / "webdev" / "project"
+            project.mkdir(parents=True)
+            data.mkdir()
+            guard = Guard(data, docker="docker")
+            guard._user_home = lambda: home
+            guard.docker_running = lambda: False
+            guard.engine_containers_live = lambda: True
+            rows = [{
+                "name": "hog-ollama",
+                "state": "running",
+                "image": "ollama/ollama:latest",
+                "reason": "",
+                "runtime": "engine",
+                "ports": [],
+            }]
+            guard.items = lambda: rows
+            guard._offline_items = lambda: [{
+                "name": "hog-ollama",
+                "state": "unknown",
+                "image": "",
+                "reason": "",
+                "runtime": "engine",
+            }]
+            guard.ai_status = lambda models=False: {"ok": True, "error": "", "items": rows, "ai": {}}
+            asked = []
+
+            def list_ai_models():
+                asked.append("models")
+                return [], "stopped after the Ollama check"
+
+            guard.list_ai_models = list_ai_models
+            body = json.dumps({"model": "qwen2.5-coder:14b", "folder": str(project)})
+            payload = guard.start_code_chat(body)
+            self.assertEqual(asked, ["models"])
+            self.assertFalse(payload["ok"])
+            self.assertNotIn("Start Ollama", payload["error"])
+            self.assertEqual(payload["error"], "stopped after the Ollama check")
+
+            guard.engine_containers_live = lambda: False
+            asked.clear()
+            refused = guard.start_code_chat(body)
+            self.assertEqual(asked, [])
+            self.assertFalse(refused["ok"])
+            self.assertIn("Press Run Ollama", refused["error"])
+
+    def test_phone_ai_uses_engine_ollama_and_drops_a_remote_host(self):
+        with tempfile.TemporaryDirectory() as folder:
+            guard = Guard(folder, docker="docker")
+            guard.docker_running = lambda: False
+            guard.engine_containers_live = lambda: True
+            guard.items = lambda: [{
+                "name": "hog-ollama",
+                "state": "running",
+                "image": "ollama/ollama:latest",
+                "reason": "",
+                "runtime": "engine",
+                "ports": [],
+            }]
+            guard.list_ai_models = lambda: ([
+                {"name": "deepseek-r1:14b"},
+                {"name": "nomic-embed-text"},
+            ], "")
+            status = guard.phone_ai_status()
+            self.assertTrue(status["running"])
+            self.assertEqual(status["models"], ["deepseek-r1:14b"])
+            seen = []
+
+            def ask(raw):
+                seen.append(json.loads(raw))
+                return {"ok": True, "error": "", "aiReply": {"model": "deepseek-r1:14b", "text": "pong", "where": "This computer"}}
+
+            guard.ask_ai = ask
+            reply = guard.phone_ai_ask(json.dumps({
+                "model": "deepseek-r1:14b",
+                "prompt": "hi",
+                "host": "http://8.8.8.8:11434",
+            }))
+            self.assertEqual(seen, [{"model": "deepseek-r1:14b", "prompt": "hi"}])
+            self.assertTrue(reply["ok"])
+            self.assertEqual(reply["text"], "pong")
+            self.assertNotIn("8.8.8.8", json.dumps(reply))
+
     def test_ollama_base_is_loopback_or_tailnet_only(self):
         from ai_box import allowed_ollama_base
         self.assertEqual(allowed_ollama_base("http://127.0.0.1:11434"), "http://127.0.0.1:11434")
@@ -3108,6 +3197,18 @@ class LocalAiPanelTest(unittest.TestCase):
             self.assertFalse(chat["ok"])
             self.assertTrue(chat.get("aiChat"))
             self.assertNotIn("8.8.8.8", chat["error"])
+
+    def test_open_webui_phone_url_uses_the_magicdns_name(self):
+        with tempfile.TemporaryDirectory() as folder:
+            Path(folder, "ai.json").write_text(json.dumps({"openWebuiPort": 3000}), encoding="utf-8")
+            guard = Guard(folder, docker="docker")
+            guard.tailscale_dns = lambda: ("hog.tail314642.ts.net", True)
+            guard.tailscale_ipv4 = lambda: "100.119.132.89"
+            self.assertEqual(guard.openwebui_phone_url("100.119.132.89", 3000), "https://hog.tail314642.ts.net:3000")
+            guard.tailscale_dns = lambda: ("", True)
+            self.assertEqual(guard.openwebui_phone_url("100.119.132.89", 3000), "https://100.119.132.89:3000")
+            guard.tailscale_dns = lambda: ("not a name", True)
+            self.assertEqual(guard.openwebui_phone_url(port=3000), "https://100.119.132.89:3000")
 
     def test_chat_page_waits_until_it_answers(self):
         from ai_box import loopback_http_ready

@@ -465,12 +465,87 @@ function paintContainers(data) {
 
 // ---------- jellyfin ----------
 let jellyUrl = "";
+let aiBusy = false;
+
+function paintAi(data) {
+  const state = $("ai-state");
+  const select = $("ai-model");
+  const ask = $("ai-ask");
+  const note = $("ai-note");
+  const err = $("ai-error");
+  if (!state || !select) return;
+  const info = data && typeof data === "object" ? data : {};
+  const running = Boolean(info.running);
+  const models = Array.isArray(info.models) ? info.models.filter((name) => name && !String(name).includes("embed")) : [];
+  const phone = readPhoneTailscale();
+  const onTailnet = Boolean(phone.vpn || phone.tailscale);
+  state.textContent = running ? (models.length ? "Models on this computer" : "Ollama is running. No chat models yet.") : "Ollama is not running";
+  if (note) {
+    note.textContent = onTailnet
+      ? "The question goes to this computer over Tailscale. It stays on your tailnet."
+      : "Turn Tailscale on for this phone. Chat only works on your tailnet.";
+  }
+  if (document.activeElement !== select) {
+    const current = select.value;
+    const same = [...select.options].map((option) => option.value).join("\n") === models.join("\n");
+    if (!same) {
+      select.replaceChildren();
+      for (const name of models) select.append(el("option", { value: name, text: name }));
+      if (models.includes(current)) select.value = current;
+    }
+  }
+  if (ask && !aiBusy) ask.disabled = !onTailnet || !running || !select.value;
+  if (err && !aiBusy) err.textContent = info.error && !info.text ? info.error : "";
+}
+
+async function askAi() {
+  if (aiBusy) return;
+  const model = ($("ai-model") && $("ai-model").value) || "";
+  const prompt = ($("ai-prompt") && $("ai-prompt").value.trim()) || "";
+  const err = $("ai-error");
+  const reply = $("ai-reply");
+  const ask = $("ai-ask");
+  if (!prompt) {
+    if (err) err.textContent = "Write a question.";
+    return;
+  }
+  aiBusy = true;
+  if (ask) ask.disabled = true;
+  if (err) err.textContent = "";
+  if (reply) reply.textContent = "Asking…";
+  try {
+    const body = await apiPost("ai", { model, prompt });
+    if (!body || body.ok === false) {
+      if (reply) reply.textContent = "";
+      if (err) err.textContent = (body && body.error) || "The model did not answer.";
+    } else {
+      if (err) err.textContent = "";
+      if (reply) reply.textContent = body.text || "";
+      if ($("ai-prompt")) $("ai-prompt").value = "";
+    }
+  } catch (error) {
+    if (isStale(error)) return;
+    if (reply) reply.textContent = "";
+    if (err) err.textContent = error.message || "Could not reach hog.";
+  } finally {
+    aiBusy = false;
+    paintAi({ running: Boolean($("ai-model") && $("ai-model").value), models: [...($("ai-model") ? $("ai-model").options : [])].map((option) => option.value), error: err ? err.textContent : "" });
+  }
+}
+
 async function loadServices() {
-  const data = await apiGet("containers");
+  const [data, ai] = await Promise.all([
+    apiGet("containers"),
+    apiGet("ai").catch((error) => {
+      if (isStale(error)) throw error;
+      return { ok: false, running: false, models: [], error: error.message || "AI chat is not available." };
+    }),
+  ]);
   lastContainers = data;
   noteFetch();
   paintJellyfin(data);
   paintContainers(data);
+  paintAi(ai);
 }
 
 function paintJellyfin(data) {
@@ -1254,6 +1329,17 @@ function paintLoadingMachine() {
   const jellyBrowser = $("jelly-browser");
   if (jellyApp) jellyApp.disabled = true;
   if (jellyBrowser) jellyBrowser.disabled = true;
+  aiBusy = false;
+  const aiState = $("ai-state");
+  const aiPrompt = $("ai-prompt");
+  const aiReply = $("ai-reply");
+  const aiError = $("ai-error");
+  const aiModel = $("ai-model");
+  if (aiState) aiState.textContent = line;
+  if (aiPrompt) aiPrompt.value = "";
+  if (aiReply) aiReply.textContent = "";
+  if (aiError) aiError.textContent = "";
+  if (aiModel) aiModel.replaceChildren();
   const roots = $("files-roots");
   if (roots) roots.replaceChildren();
   const crumbs = $("files-crumbs");
@@ -1412,6 +1498,8 @@ function wire() {
   $("hog-chip").addEventListener("click", hogSheet);
   $("pair-back").addEventListener("click", backToHogs);
   $("sheet").addEventListener("click", (ev) => { if (ev.target.matches("[data-close]")) closeSheet(); });
+  const aiAsk = $("ai-ask");
+  if (aiAsk) aiAsk.addEventListener("click", () => { askAi().catch((error) => { if (!isStale(error)) toast(error.message || "Could not reach hog.", true); }); });
   $("jelly-app").addEventListener("click", () => { if (native) native.openJellyfin(jellyUrl); else openUrl(jellyUrl); });
   $("jelly-browser").addEventListener("click", () => openUrl(jellyUrl));
   $("files-upload").addEventListener("click", () => (native ? native.upload(files.root, files.path) : onUpload({ key: "demo", name: "IMG_2041.jpg", sent: 6_291_456, total: 9_437_184, hog: config().id })));
@@ -1601,6 +1689,9 @@ const demo = (() => {
     async get(route) {
       await new Promise((r) => setTimeout(r, slow));
       setConn(true);
+      if (route === "ai") {
+        return { ok: true, running: true, models: ["deepseek-r1:14b"], error: "", model: "", text: "" };
+      }
       if (route === "containers") {
         if (currentId === "b") {
           return { ok: true, docker: true, jellyfinUrl: "", items: [
@@ -1634,6 +1725,11 @@ const demo = (() => {
       return { ok: true };
     },
     async post(route, body) {
+      if (route === "ai") {
+        const prompt = String(body.prompt || "").trim();
+        if (!prompt) return { ok: true, status: 200, body: { ok: false, error: "Write a question.", text: "" } };
+        return { ok: true, status: 200, body: { ok: true, model: body.model || "deepseek-r1:14b", text: `Demo reply to: ${prompt}`, error: "" } };
+      }
       if (route === "containers") {
         const data = await this.get("containers");
         return { ok: true, status: 200, body: { ...data, ok: true } };

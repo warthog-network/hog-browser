@@ -140,7 +140,7 @@ test("state: wrong codes burn the code and rate-limit the IP and everyone", () =
   assert.throws(() => g.pair({ code: blocked.plain, ip: "100.70.1.1" }), (e) => e.status === 429);
 });
 
-async function withApi(fn) {
+async function withApi(fn, extra = {}) {
   const dir = tempDir("hog-mobile-api-");
   const shares = join(dir, "hog-shares");
   mkdirSync(shares);
@@ -154,7 +154,7 @@ async function withApi(fn) {
     return { ok: true, error: "", docker: true, items: [{ name: "jellyfin", state: action === "stop" ? "exited" : "running", image: "jellyfin/jellyfin", runtime: "engine", links: [] }], jellyfinUrl: "http://100.64.0.1:8096" };
   };
   const mining = () => ({ enabled: true, miningNetwork: "defi", blocks: 3, rejected: 1, command: "./bzminer -a warthog", remoteCommand: "secret-ish", workers: [{ worker: "rig1", connected: 1, shares: 9, address: "aa", source: "100.64.0.4" }] });
-  const api = createMobileApi({ state, files, mining, containers, info: () => ({ name: "hog", version: "test" }) });
+  const api = createMobileApi({ state, files, mining, containers, info: () => ({ name: "hog", version: "test" }), ...extra });
   const listener = createMobileListener({ handler: api, findTailnet: () => [] });
   const port = await listener.start(0);
   try {
@@ -177,7 +177,7 @@ test("mobile API: every call but ping and pair needs the token", async () => {
     const ping = await call(port, { path: "/m/v1/ping" });
     assert.equal(ping.status, 200);
     assert.equal(ping.json.app, "hog");
-    for (const path of ["/m/v1/session", "/m/v1/containers", "/m/v1/mining", "/m/v1/files/roots", "/m/v1/files/raw?root=shares&path=hello.txt"]) {
+    for (const path of ["/m/v1/session", "/m/v1/containers", "/m/v1/mining", "/m/v1/ai", "/m/v1/files/roots", "/m/v1/files/raw?root=shares&path=hello.txt"]) {
       const bare = await call(port, { path });
       assert.equal(bare.status, 401, path);
       const wrong = await call(port, { path, headers: { authorization: "Bearer not-a-real-token-at-all-000000" } });
@@ -211,6 +211,35 @@ test("mobile API: bad tokens from one IP get rate-limited", async () => {
     for (let i = 0; i < 31; i++) last = (await call(port, { path: "/m/v1/session", headers: { authorization: `Bearer wrong-token-number-${i}-padding` } })).status;
     assert.equal(last, 429);
   });
+});
+
+test("mobile API: ai chat asks this computer and drops a remote host", async () => {
+  const seen = [];
+  const ai = async (action, body) => {
+    seen.push([action, body]);
+    if (action === "status") return { ok: true, running: true, models: ["deepseek-r1:14b"], error: "", model: "", text: "" };
+    return { ok: true, running: true, models: [], error: "", model: body.model, text: "pong" };
+  };
+  await withApi(async ({ port, state }) => {
+    const token = await pairPhone(port, state);
+    const auth = { authorization: `Bearer ${token}`, "content-type": "application/json" };
+    const status = await call(port, { path: "/m/v1/ai", headers: auth });
+    assert.equal(status.status, 200);
+    assert.equal(status.json.running, true);
+    assert.deepEqual(status.json.models, ["deepseek-r1:14b"]);
+    const asked = await call(port, {
+      method: "POST",
+      path: "/m/v1/ai",
+      headers: auth,
+      body: { model: "deepseek-r1:14b", prompt: "hi", host: "http://8.8.8.8:11434" },
+    });
+    assert.equal(asked.status, 200);
+    assert.equal(asked.json.text, "pong");
+    assert.deepEqual(seen, [
+      ["status", undefined],
+      ["ask", { model: "deepseek-r1:14b", prompt: "hi" }],
+    ]);
+  }, { ai });
 });
 
 test("mobile API: containers and mining show only what the phone needs", async () => {

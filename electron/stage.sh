@@ -33,6 +33,7 @@ cp -a \
   "${ROOT}/bookmark_files.py" \
   "${ROOT}/server_guard.py" \
   "${ROOT}/mobile_guard.py" \
+  "${ROOT}/mobile_ai.py" \
   "${ROOT}/server.mjs" \
   "${ROOT}/mining.mjs" \
   "${ROOT}/stratum.mjs" \

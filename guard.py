@@ -4896,10 +4896,24 @@ class Guard(LocalAi):
             return False
         return bool(self._native_engine_status().get("ok"))
 
+    def container_rows(self, docker_up=None, live=None):
+        """Container rows, including Engine when the default context is a stopped Desktop.
+
+        `docker info` follows the current context. That context can be Docker
+        Desktop while Desktop is stopped and hog-ollama is still running on
+        the Engine socket. Status and Code chat have to read the same rows.
+        Pass live when the caller already knows whether a runtime answered.
+        """
+        if live is None:
+            if docker_up is None:
+                docker_up = self.docker_running()
+            live = bool(docker_up or self.engine_containers_live())
+        return self.items() if live else self._offline_items()
+
     def engine_status(self):
         running = self.docker_running()
-        live = running or self.engine_containers_live()
-        items = self.items() if live else self._offline_items()
+        live = bool(running or self.engine_containers_live())
+        items = self.container_rows(live=live)
         jellyfin_up = any(
             isinstance(item, dict) and item.get("name") == "jellyfin" and item.get("state") == "running" and not item.get("reason")
             for item in items
@@ -7351,6 +7365,7 @@ class Guard(LocalAi):
             dns, live = self.tailscale_dns()
             problem, enable = self._publish_open_webui() if live else ("", "")
             port = self.openwebui_host_port()
+            phone = self.openwebui_phone_url(port=port) if live and port else ""
             if enable:
                 notice = (
                     f"{verb} {name}. Allow Tailscale serve once from this panel. "
@@ -7358,10 +7373,10 @@ class Guard(LocalAi):
                 )
             elif problem:
                 notice = f"{verb} {name}. {problem}"
-            elif live and port and self.tailscale_ipv4():
+            elif phone:
                 notice = (
                     f"{verb} {name}. On this computer open http://127.0.0.1:{port}. "
-                    f"On your phone open https://{self.tailscale_ipv4()}:{port}. "
+                    f"On your phone open {phone}. "
                     "The first account you create in Open WebUI becomes the admin."
                 )
             elif port:
