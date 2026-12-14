@@ -108,6 +108,22 @@ class TokenStore(context: Context) {
 
     fun token(): String? = synchronized(lock) { tokenUnlocked(current()) }
 
+    /** One paired computer, including its token, for a send that stays on that computer. */
+    class Pin(
+        val id: String,
+        val host: String,
+        val ip: String,
+        val port: Int,
+        val token: String,
+        val label: String,
+    )
+
+    fun pin(id: String): Pin? = synchronized(lock) {
+        val row = profiles.find { it.id == id } ?: return null
+        val token = tokenUnlocked(row) ?: return null
+        Pin(row.id, row.host, row.ip, row.port, token, row.label.ifEmpty { row.host.ifEmpty { row.ip } })
+    }
+
     /**
      * Add this hog, or refresh the token when the same computer is paired again.
      * Same computer means the same port and the same name or the same Tailscale IP.

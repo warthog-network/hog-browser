@@ -78,6 +78,7 @@ import { answerDappRequest, CHAINS, DappError } from "./dapp-bundle.js";
 import { FitAddon, Terminal } from "./xterm-bundle.js";
 import { smbLinks } from "./files-core.js";
 import { createFilesView } from "./files-view.js";
+import { createHogsView } from "./hogs-view.js";
 import { refreshPhoneApp, wirePhoneCard } from "./phone-settings.js";
 import { refreshJellyfinLan, wireJellyfinLan } from "./jellyfin-lan.js";
 import { validateAddress } from "./wallet-bundle.js";
@@ -657,6 +658,7 @@ function reportShareDrop() {
 function hideBrowserSettings() {
   hideBookmarksView();
   hideFilesView();
+  hideHogsView();
   const panel = $("browser-settings");
   const menu = $("settings-menu");
   if (menu) menu.hidden = true;
@@ -680,13 +682,15 @@ function pageSurfaceClear() {
   const shell = $("shell-view");
   const marks = $("bookmarks-view");
   const filesPage = $("files-view");
-  return home.hidden && $("browser-settings").hidden && (!shell || shell.hidden) && (!marks || marks.hidden) && (!filesPage || filesPage.hidden);
+  const hogsPage = $("hogs-view");
+  return home.hidden && $("browser-settings").hidden && (!shell || shell.hidden) && (!marks || marks.hidden) && (!filesPage || filesPage.hidden) && (!hogsPage || hogsPage.hidden);
 }
 
 function showBrowserSettings() {
   hideShell();
   hideBookmarksView();
   hideFilesView();
+  hideHogsView();
   hideBookmarkRow();
   hideSuggestions();
   closePopovers();
@@ -735,6 +739,10 @@ function normalizeSettingsPage(page) {
 function showSettingsPage(page) {
   if (page === "explorer") {
     showFilesView();
+    return;
+  }
+  if (page === "hogs") {
+    showHogsView();
     return;
   }
   const next = normalizeSettingsPage(page);
@@ -790,6 +798,7 @@ function showHome() {
   hideShell();
   hideBookmarksView();
   hideFilesView();
+  hideHogsView();
   hideBookmarkRow();
   hideSuggestions();
   closePopovers();
@@ -1434,6 +1443,50 @@ function filesViewOpen() {
   return Boolean(filesView && filesView.isOpen());
 }
 
+let hogsView = null;
+
+function hogs() {
+  if (!hogsView) hogsView = createHogsView({ openUrl: (url) => openUrl(url) });
+  return hogsView;
+}
+
+function hogsViewOpen() {
+  return Boolean(hogsView && hogsView.isOpen());
+}
+
+function hideHogsView() {
+  if (!hogsViewOpen()) return;
+  hogsView.close();
+  if (/^hog:\/\/hogs/i.test(addressInput.value)) addressInput.value = activeTab()?.url || "";
+}
+
+function showHogsView() {
+  hideShell();
+  hideSuggestions();
+  closePopovers();
+  hideBrowserSettings();
+  hideBookmarkRow();
+  hideFilesView();
+  hideBookmarksView();
+  viewSeq += 1;
+  home.hidden = true;
+  paintWorldButton();
+  status.hidden = true;
+  frame.hidden = true;
+  $("view").classList.remove("is-page");
+  frame.removeAttribute("srcdoc");
+  if (frame.getAttribute("src")) frame.src = "about:blank";
+  parkNode();
+  addressInput.value = "hog://hogs";
+  markHomeIntro();
+  hogs().open().catch((error) => showToast(error.message || "Hogs did not open.", "error"));
+  reportView(false);
+  requestAnimationFrame(() => {
+    if (hogsViewOpen()) reportView(false);
+    requestAnimationFrame(() => { if (hogsViewOpen()) reportView(false); });
+  });
+}
+
 function hideFilesView() {
   if (!filesViewOpen()) return;
   filesView.close();
@@ -1445,6 +1498,7 @@ function showFilesView(target = {}) {
   hideSuggestions();
   closePopovers();
   hideBrowserSettings();
+  hideHogsView();
   hideBookmarkRow();
   viewSeq += 1;
   home.hidden = true;
@@ -2579,7 +2633,7 @@ function onPageMessage(msg) {
   renderTabs();
   if (tab.id !== activeId) return;
   // A page finishing in the background must not close hog://bookmarks or hog://files.
-  if (bookmarksViewOpen() || filesViewOpen()) {
+  if (bookmarksViewOpen() || filesViewOpen() || hogsViewOpen()) {
     updateNav();
     updateStar();
     return;
@@ -2597,6 +2651,10 @@ async function openUrl(raw, { push = true, method, fields } = {}) {
   let text = String(raw || "").trim();
   if (/^hog:\/\/bookmarks\/?$/i.test(text)) {
     showBookmarksView();
+    return;
+  }
+  if (/^hog:\/\/hogs\/?$/i.test(text)) {
+    showHogsView();
     return;
   }
   if (/^hog:\/\/files(\/.*)?$/i.test(text)) {
@@ -8689,7 +8747,7 @@ function menuItems(kind) {
     return [...$("settings-menu").querySelectorAll("[data-settings]")].map((button) => ({
       title: button.querySelector("span")?.textContent || "",
       sub: button.querySelector("small")?.textContent || "",
-      accent: button.dataset.settings === "files" || button.dataset.settings === "tailscale" || button.dataset.settings === "explorer"
+      accent: button.dataset.settings === "files" || button.dataset.settings === "tailscale" || button.dataset.settings === "explorer" || button.dataset.settings === "hogs"
         ? "flare"
         : button.dataset.settings === "general"
           ? "gold"

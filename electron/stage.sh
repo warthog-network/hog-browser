@@ -40,6 +40,7 @@ cp -a \
   "${ROOT}/tailnet.mjs" \
   "${ROOT}/files.mjs" \
   "${ROOT}/mobile.mjs" \
+  "${ROOT}/hogs.mjs" \
   "${ROOT}/miner-local.mjs" \
   "${ROOT}/bz-stats.mjs" \
   "${ROOT}/jellyfin-lan.mjs" \

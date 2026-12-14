@@ -409,9 +409,13 @@ test("mobile API: Files through the phone listener keep hog://files rules", asyn
     assert.equal((await call(port, { method: "POST", path: "/m/v1/files/rename", headers: change, body: { root: "shares", path: "Photos/pic.txt", name: "pic2.txt" } })).status, 200);
     const trashed = await call(port, { method: "POST", path: "/m/v1/files/trash", headers: change, body: { root: "shares", paths: ["Photos/pic2.txt"] } });
     assert.equal(trashed.status, 200);
-    // Desktop-only actions are not on the phone API.
-    for (const route of ["roots", "move", "copy", "restore", "purge"]) {
+    // Listing roots and emptying trash stay off this API. move, copy and restore
+    // are allowed so another Hog can paste here; a body that is not a transfer is refused.
+    for (const route of ["roots", "purge"]) {
       assert.equal((await call(port, { method: "POST", path: `/m/v1/files/${route}`, headers: change, body: { action: "add", path: "/", root: "shares", all: true } })).status, 404, route);
+    }
+    for (const route of ["move", "copy", "restore"]) {
+      assert.equal((await call(port, { method: "POST", path: `/m/v1/files/${route}`, headers: change, body: { action: "add", path: "/", root: "shares", all: true } })).status, 400, route);
     }
     assert.equal((await call(port, { path: "/m/v1/files/trash?root=shares", headers: auth })).status, 404);
   });

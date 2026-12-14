@@ -23,6 +23,7 @@ import android.widget.Toast
 import androidx.core.content.FileProvider
 import androidx.webkit.WebViewAssetLoader
 import com.google.zxing.integration.android.IntentIntegrator
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.io.File
@@ -32,6 +33,7 @@ import java.security.SecureRandom
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : Activity() {
     private lateinit var web: WebView
@@ -43,6 +45,7 @@ class MainActivity : Activity() {
     private var pageReady = false
     private var pendingScan: String? = null
     private var uploadTarget: Pair<String, String>? = null
+    private val sendBusy = AtomicBoolean(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -338,6 +341,12 @@ class MainActivity : Activity() {
             io.execute { shareFile(root, path, name) }
         }
 
+        /** Copy a file or folder from the computer on screen into another paired hog's hog-shares. */
+        @JavascriptInterface
+        fun sendTo(destId: String, root: String, path: String) {
+            io.execute { copyToHog(destId, root, path) }
+        }
+
         /** Native player for videos; the token stays on this side. */
         @JavascriptInterface
         fun play(root: String, path: String, name: String) = main.post {
@@ -553,6 +562,232 @@ class MainActivity : Activity() {
             main.post { startActivity(Intent.createChooser(send, name)) }
         } catch (e: Exception) {
             event(JSONObject().put("type", "toast").put("text", "Share failed: ${e.message ?: "network error"}").put("error", true))
+        }
+    }
+
+    private class SendJob(val dest: String) {
+        var current = ""
+        var filesSeen = 0
+        var filesDone = 0
+        var filesTotal = 0
+        var bytesDone = 0L
+        var bytesTotal = 0L
+        var finishedBytes = 0L
+        var countedBytes = 0L
+        var expected = 0L
+        var skipped = 0
+        var cut = false
+
+        fun note(sent: Long, total: Long) {
+            if (total != expected) {
+                bytesTotal += total - expected
+                expected = total
+            }
+            bytesDone = finishedBytes + sent
+        }
+
+        fun finishFile(total: Long) {
+            finishedBytes += total
+            bytesDone = finishedBytes
+            filesDone += 1
+            current = ""
+            expected = 0
+        }
+
+        fun event(phase: String): JSONObject = JSONObject()
+            .put("type", "send")
+            .put("phase", phase)
+            .put("current", current)
+            .put("filesSeen", filesSeen)
+            .put("filesDone", filesDone)
+            .put("filesTotal", filesTotal)
+            .put("bytesDone", bytesDone)
+            .put("bytesTotal", bytesTotal)
+            .put("dest", dest)
+            .put("skipped", skipped)
+            .put("cut", cut)
+            .put("done", phase == "done")
+    }
+
+    private fun sendEvent(obj: JSONObject) {
+        if (!obj.has("type")) obj.put("type", "send")
+        event(obj)
+    }
+
+    private fun badName(name: String): Boolean {
+        if (name.isEmpty() || name == "." || name == "..") return true
+        if (name != name.trim() || name.length > 255) return true
+        if (name == ".hog-trash" || name.startsWith(".hog-upload-")) return true
+        return name.any { it == '/' || it == '\\' || it.code < 0x20 || it.code == 0x7f }
+    }
+
+    private fun listFolder(host: String, port: Int, token: String, root: String, path: String): JSONObject? {
+        val conn = api.openPinned("GET", "files/list?" + q("root" to root, "path" to path), host, port, token, timeoutMs = 60_000)
+        val resp = try { api.read(conn) } finally { conn.disconnect() }
+        if (resp.status == 200) return JSONObject(resp.text.ifBlank { "{}" })
+        val err = errorText(resp)
+        if (err.contains("file, not a folder", ignoreCase = true)) return null
+        throw IOException(err)
+    }
+
+    private fun makeDir(host: String, port: Int, token: String, root: String, parent: String, name: String) {
+        val body = JSONObject().put("root", root).put("path", parent).put("name", name).toString()
+        val resp = api.postPinned("files/mkdir", body, host, port, token)
+        if (resp.status in 200..299) return
+        val err = errorText(resp)
+        if (err.contains("already there", ignoreCase = true)) return
+        throw IOException(err)
+    }
+
+    private fun pipeFile(
+        sourceHost: String, sourcePort: Int, sourceToken: String, fromRoot: String, fromPath: String,
+        destHost: String, destPort: Int, destToken: String, toRoot: String, toDir: String, name: String,
+        onProgress: (Long, Long) -> Unit,
+    ): Long {
+        val conn = api.openPinned("GET", "files/raw?" + q("root" to fromRoot, "path" to fromPath), sourceHost, sourcePort, sourceToken, timeoutMs = 120_000)
+        try {
+            if (conn.responseCode != 200) throw IOException(errorText(api.read(conn)))
+            val total = conn.contentLengthLong
+            if (total < 0) throw IOException("That file did not say how big it is.")
+            val id = ByteArray(8).also { SecureRandom().nextBytes(it) }.joinToString("") { "%02x".format(it) }
+            conn.inputStream.use { stream ->
+                val buf = ByteArray(CHUNK)
+                if (total == 0L) {
+                    putChunk(toRoot, toDir, name, id, 0, 0, buf, 0, destHost, destPort, destToken)
+                    onProgress(0, 0)
+                    return 0
+                }
+                var offset = 0L
+                while (offset < total) {
+                    val want = minOf(buf.size.toLong(), total - offset).toInt()
+                    var n = 0
+                    while (n < want) {
+                        val read = stream.read(buf, n, want - n)
+                        if (read < 0) break
+                        n += read
+                    }
+                    if (n == 0) throw IOException("That file ended early.")
+                    putChunk(toRoot, toDir, name, id, offset, total, buf, n, destHost, destPort, destToken)
+                    offset += n
+                    onProgress(offset, total)
+                }
+            }
+            return total
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun countTree(host: String, port: Int, token: String, root: String, path: String, display: String, job: SendJob) {
+        val listed = listFolder(host, port, token, root, path) ?: return
+        if (listed.optBoolean("truncated")) job.cut = true
+        val entries = listed.optJSONArray("entries") ?: JSONArray()
+        for (i in 0 until entries.length()) {
+            val entry = entries.getJSONObject(i)
+            val name = entry.optString("name")
+            if (badName(name)) continue
+            val child = if (path.isEmpty()) name else "$path/$name"
+            val shown = if (display.isEmpty()) name else "$display/$name"
+            when (entry.optString("type")) {
+                "dir" -> countTree(host, port, token, root, child, shown, job)
+                "file" -> {
+                    job.filesSeen += 1
+                    job.countedBytes += entry.optLong("size")
+                    job.current = shown
+                    sendEvent(job.event("count"))
+                }
+            }
+        }
+    }
+
+    private fun copyTree(
+        sourceHost: String, sourcePort: Int, sourceToken: String, fromRoot: String, fromPath: String,
+        destHost: String, destPort: Int, destToken: String, toRoot: String, toDir: String, name: String, display: String,
+        job: SendJob,
+    ) {
+        val listed = listFolder(sourceHost, sourcePort, sourceToken, fromRoot, fromPath)
+        if (listed == null) {
+            job.current = display
+            job.expected = 0
+            sendEvent(job.event("send"))
+            val total = pipeFile(sourceHost, sourcePort, sourceToken, fromRoot, fromPath, destHost, destPort, destToken, toRoot, toDir, name) { sent, size ->
+                job.note(sent, size)
+                sendEvent(job.event("send"))
+            }
+            job.finishFile(total)
+            sendEvent(job.event("send"))
+            return
+        }
+        makeDir(destHost, destPort, destToken, toRoot, toDir, name)
+        val next = if (toDir.isEmpty()) name else "$toDir/$name"
+        if (listed.optBoolean("truncated")) job.cut = true
+        val entries = listed.optJSONArray("entries") ?: JSONArray()
+        for (i in 0 until entries.length()) {
+            val entry = entries.getJSONObject(i)
+            val entryName = entry.optString("name")
+            if (badName(entryName)) {
+                job.skipped += 1
+                continue
+            }
+            val child = "$fromPath/$entryName"
+            val shown = "$display/$entryName"
+            when (entry.optString("type")) {
+                "dir" -> copyTree(sourceHost, sourcePort, sourceToken, fromRoot, child, destHost, destPort, destToken, toRoot, next, entryName, shown, job)
+                "file" -> {
+                    job.current = shown
+                    job.expected = entry.optLong("size")
+                    sendEvent(job.event("send"))
+                    val total = pipeFile(sourceHost, sourcePort, sourceToken, fromRoot, child, destHost, destPort, destToken, toRoot, next, entryName) { sent, size ->
+                        job.note(sent, size)
+                        sendEvent(job.event("send"))
+                    }
+                    job.finishFile(total)
+                    sendEvent(job.event("send"))
+                }
+                else -> job.skipped += 1
+            }
+        }
+    }
+
+    private fun copyToHog(destId: String, root: String, path: String) {
+        if (!sendBusy.compareAndSet(false, true)) {
+            sendEvent(JSONObject().put("error", "A send is already going."))
+            return
+        }
+        try {
+            val source = store.pin(store.id()) ?: throw IOException("This phone is not paired.")
+            val dest = store.pin(destId) ?: throw IOException("That computer is not paired on this phone.")
+            if (dest.id == source.id) throw IOException("Pick a different computer.")
+            val sourceHost = api.route(source.host, source.ip)
+            val destHost = api.route(dest.host, dest.ip)
+            val job = SendJob(dest.label.ifBlank { "that computer" })
+            val baseName = path.substringAfterLast('/').ifBlank { "file" }
+            if (badName(baseName)) throw IOException("That name is not allowed.")
+            val listed = listFolder(sourceHost, source.port, source.token, root, path)
+            if (listed == null) {
+                job.filesTotal = 1
+                job.current = baseName
+                sendEvent(job.event("send"))
+                val total = pipeFile(sourceHost, source.port, source.token, root, path, destHost, dest.port, dest.token, "shares", "", baseName) { sent, size ->
+                    job.note(sent, size)
+                    sendEvent(job.event("send"))
+                }
+                job.finishFile(total)
+            } else {
+                job.current = baseName
+                sendEvent(job.event("count"))
+                countTree(sourceHost, source.port, source.token, root, path, baseName, job)
+                job.filesTotal = job.filesSeen
+                job.bytesTotal = job.countedBytes
+                job.current = ""
+                sendEvent(job.event("send"))
+                copyTree(sourceHost, source.port, source.token, root, path, destHost, dest.port, dest.token, "shares", "", baseName, baseName, job)
+            }
+            sendEvent(job.event("done"))
+        } catch (e: Exception) {
+            sendEvent(JSONObject().put("error", e.message ?: "That send did not work."))
+        } finally {
+            sendBusy.set(false)
         }
     }
 

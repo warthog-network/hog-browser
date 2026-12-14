@@ -14,7 +14,8 @@ import { createStratumBridge, headHeights, isWarthogAddress, stratumPort } from 
 import { magicDnsName, rigNameSuggestion, tailnetAddresses } from "./tailnet.mjs";
 import { createFilesService, handleFilesRequest } from "./files.mjs";
 import { execFile, spawn } from "node:child_process";
-import { createMobileApi, createMobileListener, createMobileState, mobilePort, pairUri, qrSvg } from "./mobile.mjs";
+import { createMobileApi, createMobileListener, createMobileState, mobileMiningView, mobilePort, pairUri, qrSvg } from "./mobile.mjs";
+import { createHogBook, createHogsHandler } from "./hogs.mjs";
 import { applyMinerLauncher, createLocalMiner, defaultMinerScript, launcherView, normalizeMinerConfig } from "./miner-local.mjs";
 import { readBzminerSnapshot } from "./bz-stats.mjs";
 import { canPrompt, changeFirewall, createLanForwarder, createLanState, lanAddresses, lanStatus, runUfw, ufwEnabled } from "./jellyfin-lan.mjs";
@@ -220,6 +221,50 @@ const MOBILE_API = createMobileApi({
   info: mobileHogInfo,
 });
 const MOBILE_LISTENER = createMobileListener({ handler: MOBILE_API, findTailnet: process.env.HOG_MOBILE_NO_TAILNET === "1" ? () => [] : tailnetAddresses });
+
+/** This computer, through the same shapes the phone API returns. */
+async function localHogCall(method, route, body) {
+  if (route === "session" && method === "GET") return { ok: true, device: { name: "This computer" }, hog: mobileHogInfo() };
+  if (route === "mining" && method === "GET") {
+    await refreshBzminer();
+    await sampleNode();
+    return mobileMiningView(miningStatus(miningEnabled));
+  }
+  if (route === "mining" && method === "POST") {
+    const action = String(body?.action || "");
+    if (action !== "start" && action !== "stop") return { ok: false, error: "action must be start or stop" };
+    const status = await mobileMiningAction(action, {});
+    const view = mobileMiningView(status);
+    if (status && status.ok === false) return { ...view, ok: false, error: String(status.error || "Could not change the miner.") };
+    return view;
+  }
+  if (route === "containers" && method === "GET") return mobileContainers("list");
+  if (route === "containers" && method === "POST") {
+    const action = String(body?.action || "");
+    const name = String(body?.name || "");
+    if (!["start", "stop", "restart"].includes(action)) return { ok: false, error: "action must be start, stop or restart" };
+    if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$/.test(name)) return { ok: false, error: "Use a plain container name." };
+    return mobileContainers(action, name);
+  }
+  if (route === "ai" && method === "GET") return mobileAi("status");
+  if (route === "ai" && method === "POST") {
+    return mobileAi("ask", { model: String(body?.model || "").slice(0, 80), prompt: String(body?.prompt || "").slice(0, 4000) });
+  }
+  return { ok: false, error: "Not found" };
+}
+
+const HOGS = createHogsHandler({
+  book: createHogBook({ file: process.env.HOG_HOGS_CONFIG || join(HOG_DATA_DIR, "hogs.json") }),
+  local: {
+    info: () => mobileHogInfo(),
+    call: (method, route, body) => localHogCall(method, route, body),
+    files(req, res, sub, search) {
+      const address = req.socket?.localPort || PORT;
+      const inner = new URL(`/api/files/${sub}${search || ""}`, `http://${WALLET_HOST}:${address}`);
+      return handleFilesRequest(FILES, req, res, inner, { origin: `http://${WALLET_HOST}:${address}` });
+    },
+  },
+});
 
 async function setMobile(enabled) {
   mobileError = "";
@@ -2946,6 +2991,15 @@ async function handle(req, res, runtime) {
       }
       const address = req.socket.localPort || PORT;
       await handleFilesRequest(FILES, req, res, url, { origin: `http://${WALLET_HOST}:${address}` });
+      return;
+    }
+
+    if (url.pathname === "/api/hogs" || url.pathname.startsWith("/api/hogs/")) {
+      if (!walletRequest) {
+        send(res, 403, { ok: false, error: "Open Hog to use Hogs" });
+        return;
+      }
+      await HOGS(req, res, url);
       return;
     }
 

@@ -59,6 +59,7 @@
           <ul>
             <li><button type="button" role="menuitem" data-settings="bookmarks"><span>Bookmarks</span><small>Folders, favorites, import and export · Ctrl+Shift+O</small></button></li>
             <li><button type="button" role="menuitem" data-settings="general"><span>General</span><small>Updates and default browser</small><span id="hog-update-menu-badge" class="hog-update-badge" hidden>Update available</span></button></li>
+            <li><button type="button" role="menuitem" data-settings="hogs"><span>Hogs</span><small>Other computers and sending files</small></button></li>
           </ul>
         </div>
       </div>
@@ -130,6 +131,7 @@
               <button type="button" data-settings="explorer">Files</button>
               <button type="button" data-settings="tailscale">Tailscale</button>
               <button type="button" data-settings="mining">Mining</button>
+              <button type="button" data-settings="hogs">Hogs</button>
               <button type="button" id="node-btn" class="node-btn" aria-label="Warthog node">Node</button>
             </div>
           </div>
@@ -339,6 +341,128 @@
             <button type="button" id="fx-viewer-next" class="fx-viewer-step is-next" aria-label="Next">›</button>
           </div>
         </section>
+        <section class="home hogs-page" id="hogs-view" aria-label="Hogs" hidden>
+          <div class="hogs-layout">
+            <aside class="hogs-side" aria-label="Computers">
+              <p class="eyebrow">Computers</p>
+              <div id="hogs-list" class="hogs-list"></div>
+              <form id="hogs-add" class="hogs-add">
+                <p class="eyebrow">Add a computer</p>
+                <p class="note">On that Hog, open Settings, then Tailscale, then Pair a phone. Enter the code here. The phone app on that computer has to be on.</p>
+                <input id="hogs-host" placeholder="name.tailnet.ts.net or 100.x.y.z" aria-label="Tailscale address" autocomplete="off" spellcheck="false">
+                <input id="hogs-code" placeholder="Pairing code" aria-label="Pairing code" autocomplete="off" spellcheck="false" maxlength="11">
+                <button type="submit" class="primary">Add computer</button>
+                <p id="hogs-add-error" class="error" role="status"></p>
+              </form>
+            </aside>
+            <div class="hogs-main">
+              <div class="hogs-head">
+                <div>
+                  <p class="eyebrow">hog://hogs</p>
+                  <h1 id="hogs-title">This computer</h1>
+                  <p id="hogs-address" class="note"></p>
+                </div>
+                <button type="button" id="hogs-forget" class="tiny" hidden>Forget</button>
+              </div>
+              <div class="hogs-tabs" role="tablist" aria-label="What to do on this computer">
+                <button type="button" data-hogs-pane="files" aria-selected="true">Files</button>
+                <button type="button" data-hogs-pane="services" aria-selected="false">Services</button>
+                <button type="button" data-hogs-pane="mining" aria-selected="false">Mining</button>
+                <button type="button" data-hogs-pane="ask" aria-selected="false">Ask</button>
+              </div>
+              <p id="hogs-status" class="note" role="status"></p>
+              <div id="hogs-progress" class="hogs-progress" hidden>
+                <div class="hogs-progress-row">
+                  <span id="hogs-progress-label"></span>
+                  <span id="hogs-progress-detail"></span>
+                </div>
+                <div class="hogs-progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+                  <div id="hogs-progress-fill"></div>
+                </div>
+              </div>
+              <div id="hogs-files">
+                <div class="hogs-filebar">
+                  <button type="button" id="hogs-up" class="tiny">Up</button>
+                  <span id="hogs-path" class="note"></span>
+                  <button type="button" id="hogs-send" class="primary">Send files here</button>
+                  <button type="button" id="hogs-send-folder" class="primary">Send a folder</button>
+                  <input id="hogs-file" type="file" multiple hidden>
+                  <input id="hogs-folder" type="file" webkitdirectory directory multiple hidden>
+                </div>
+                <div class="bm-toolbar fx-toolbar hogs-filetools">
+                  <input id="hogs-filter" type="search" autocomplete="off" spellcheck="false" placeholder="Filter this folder" aria-label="Filter files">
+                  <label class="bm-sort fx-deep" title="Search every folder below this one"><input id="hogs-deep" type="checkbox"> Subfolders</label>
+                  <label class="bm-sort">Sort
+                    <select id="hogs-sort" aria-label="Sort files">
+                      <option value="name">Name</option>
+                      <option value="mtime">Modified</option>
+                      <option value="size">Size</option>
+                      <option value="kind">Type</option>
+                    </select>
+                  </label>
+                  <button type="button" id="hogs-dir" class="tiny fx-tool" aria-label="Reverse order" title="Reverse order">↓</button>
+                  <div class="segment-control fx-views" role="group" aria-label="View">
+                    <button type="button" data-hogs-view="list" aria-pressed="true">☰ List</button>
+                    <button type="button" data-hogs-view="grid" aria-pressed="false">▦ Grid</button>
+                  </div>
+                </div>
+                <div id="hogs-selbar" class="fx-selbar is-empty" aria-hidden="true">
+                  <strong id="hogs-sel-count"></strong>
+                  <button type="button" data-hogs-act="open">Open</button>
+                  <button type="button" data-hogs-act="download" title="Save onto this computer">Download</button>
+                  <button type="button" data-hogs-act="cut">Cut</button>
+                  <button type="button" data-hogs-act="copy">Copy</button>
+                  <button type="button" data-hogs-act="rename">Rename</button>
+                  <button type="button" data-hogs-act="trash" class="danger-text">Delete</button>
+                  <button type="button" data-hogs-act="send">Send to…</button>
+                  <button type="button" data-hogs-act="clear" class="fx-sel-clear">✕ Clear</button>
+                </div>
+                <div id="hogs-clip" class="fx-clip" hidden>
+                  <span id="hogs-clip-text"></span>
+                  <button type="button" id="hogs-paste" class="primary">Paste here</button>
+                  <button type="button" id="hogs-clip-clear">Cancel</button>
+                </div>
+                <div id="hogs-pane" class="fx-pane is-list hogs-pane">
+                  <div class="fx-list-head" id="hogs-list-head">
+                    <span></span><span data-fx-sort="name">Name</span><span data-fx-sort="kind">Type</span><span data-fx-sort="size">Size</span><span data-fx-sort="mtime">Modified</span>
+                  </div>
+                  <div id="hogs-entries" class="fx-items"></div>
+                  <p id="hogs-empty" class="note bm-empty" hidden></p>
+                </div>
+              </div>
+              <div id="hogs-services" hidden>
+                <ul id="hogs-containers" class="hogs-entries"></ul>
+                <p id="hogs-jellyfin" class="note"></p>
+              </div>
+              <div id="hogs-mining" hidden>
+                <p id="hogs-mine" class="note"></p>
+                <div class="row">
+                  <button type="button" id="hogs-mine-start" class="primary">Start miner</button>
+                  <button type="button" id="hogs-mine-stop">Stop miner</button>
+                </div>
+              </div>
+              <div id="hogs-ask" hidden>
+                <label class="hogs-ask-model">Model <select id="hogs-model"></select></label>
+                <textarea id="hogs-prompt" maxlength="4000" rows="4" placeholder="Ask the model on the selected computer"></textarea>
+                <button type="button" id="hogs-ask-go" class="primary">Ask</button>
+                <p id="hogs-reply" class="note"></p>
+              </div>
+            </div>
+          </div>
+          <div id="hogs-dialog-back" class="hogs-dialog-back" hidden>
+            <form id="hogs-dialog" class="connect-card hogs-dialog" role="dialog" aria-modal="true" aria-labelledby="hogs-dialog-title">
+              <p class="eyebrow" id="hogs-dialog-title">Confirm</p>
+              <p id="hogs-dialog-text" class="note"></p>
+              <input id="hogs-dialog-input" autocomplete="off" spellcheck="false" maxlength="255" aria-label="Name" hidden>
+              <div id="hogs-dialog-choices" class="hogs-choices" hidden></div>
+              <p id="hogs-dialog-error" class="error" role="status"></p>
+              <div class="row">
+                <button type="submit" class="primary" id="hogs-dialog-ok">OK</button>
+                <button type="button" id="hogs-dialog-cancel">Cancel</button>
+              </div>
+            </form>
+          </div>
+        </section>
         <section class="home" id="browser-settings" hidden>
           <div class="settings-shell">
             <nav id="settings-nav" class="settings-nav" aria-label="Settings">
@@ -348,6 +472,7 @@
               <button type="button" data-settings="networks" data-area="home"><span>Networks</span><small>Docker networks</small></button>
               <button type="button" data-settings="tailscale" data-area="home"><span>Tailscale</span><small>Phone access</small></button>
               <button type="button" data-settings="mining" data-area="home"><span>Solo mining</span><small>BzMiner</small></button>
+              <button type="button" data-settings="hogs" data-area="home"><span>Hogs</span><small>Other computers</small></button>
             </nav>
             <div class="settings-panes">
           <div id="settings-general" hidden>

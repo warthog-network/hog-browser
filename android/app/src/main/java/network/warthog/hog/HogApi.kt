@@ -38,6 +38,23 @@ class HogApi(private val store: TokenStore) {
 
     fun current(): String = pick(store.host, store.ip)
 
+    /**
+     * Address for one paired computer, without changing which address the
+     * selected computer uses. Tries the .ts.net name, then the Tailscale IP.
+     */
+    fun route(host: String, ip: String): String {
+        val name = host.takeIf { it.isNotEmpty() && Tailnet.isTsName(it) }
+        val addr = ip.takeIf { it.isNotEmpty() && Tailnet.isIp(it) }
+        if (name == null) return addr ?: host
+        if (addr == null) return name
+        return try {
+            InetAddress.getByName(name)
+            name
+        } catch (e: UnknownHostException) {
+            addr
+        }
+    }
+
     /** The next call tries the .ts.net name again. Used when the selected hog changes. */
     fun clearRoute() {
         usingIp = false

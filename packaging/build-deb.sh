@@ -110,10 +110,12 @@ cp -a \
   "${HB}/tailnet.mjs" \
   "${HB}/files.mjs" \
   "${HB}/mobile.mjs" \
+  "${HB}/hogs.mjs" \
   "${HB}/miner-local.mjs" \
   "${HB}/bz-stats.mjs" \
   "${HB}/jellyfin-lan.mjs" \
   "${HB}/mobile_guard.py" \
+  "${HB}/mobile_ai.py" \
   "${HB}/opfs-polyfill.js" \
   "${HB}/package.json" \
   "${HB}/package-lock.json" \

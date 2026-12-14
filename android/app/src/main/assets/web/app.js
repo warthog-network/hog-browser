@@ -14,6 +14,8 @@ let current = "home";
 let timers = {};
 let files = { roots: [], root: "shares", path: "", entries: [], q: "", back: [], forward: [] };
 let uploads = new Map();
+let filesBusy = false;
+let sendGen = 0;
 let cfgCache = { paired: false, hogs: [] };
 let scannedIp = "";
 let lastMining = null;
@@ -35,6 +37,7 @@ window.hogNative = {
   event(raw) {
     const ev = typeof raw === "string" ? JSON.parse(raw) : raw;
     if (ev.type === "upload") onUpload(ev);
+    else if (ev.type === "send") onSend(ev);
     else if (ev.type === "download") toast(ev.error ? ev.error : ev.done ? `Saved to Downloads/Hog: ${ev.name}` : `Downloading ${ev.name}…`, Boolean(ev.error));
     else if (ev.type === "toast") toast(ev.text, Boolean(ev.error));
   },
@@ -132,6 +135,26 @@ function size(n) {
   let i = 0;
   while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
   return `${n < 10 && i ? n.toFixed(1) : Math.round(n)} ${u[i]}`;
+}
+
+/** Words and a percent for a send to another computer. */
+function sendProgressText(job) {
+  if (!job) return null;
+  if (job.phase === "count") {
+    const seen = job.filesSeen || 0;
+    return {
+      name: `Counting files in ${job.current || "this folder"}`,
+      detail: seen ? `${seen} file${seen === 1 ? "" : "s"} so far` : "Looking through the folder",
+      percent: 0,
+    };
+  }
+  const index = job.filesTotal ? Math.min(job.filesDone + (job.current ? 1 : 0), job.filesTotal) : job.filesDone;
+  const fileNo = job.filesTotal ? `File ${index} of ${job.filesTotal}` : `${job.filesDone} file${job.filesDone === 1 ? "" : "s"}`;
+  const amount = job.bytesTotal > 0 ? `${size(job.bytesDone)} of ${size(job.bytesTotal)}` : (job.bytesDone > 0 ? size(job.bytesDone) : "");
+  const percent = job.bytesTotal > 0
+    ? Math.max(0, Math.min(100, Math.round((job.bytesDone / job.bytesTotal) * 100)))
+    : (job.filesTotal > 0 ? Math.round((job.filesDone / job.filesTotal) * 100) : 0);
+  return { name: job.current || `Sending to ${job.dest || "that computer"}`, detail: amount ? `${fileNo} · ${amount}` : fileNo, percent };
 }
 
 function when(ms) {
@@ -990,15 +1013,32 @@ function fileForward() {
 }
 
 async function loadFiles() {
-  if (!files.roots.length) {
-    const r = await apiGet("files/roots");
-    files.roots = (r.roots || []).filter((x) => x.ok);
-    if (!files.roots.find((x) => x.id === files.root) && files.roots[0]) files.root = files.roots[0].id;
+  const gen = viewGen;
+  filesBusy = true;
+  paintChip();
+  const list = $("files-list");
+  if (list) list.replaceChildren(el("li", { class: "empty", text: "Loading files…" }));
+  try {
+    if (!files.roots.length) {
+      const r = await apiGet("files/roots");
+      files.roots = (r.roots || []).filter((x) => x.ok);
+      if (!files.roots.find((x) => x.id === files.root) && files.roots[0]) files.root = files.roots[0].id;
+    }
+    const data = files.q ? await apiGet(`files/search?${fileQuery({ q: files.q })}`) : await apiGet(`files/list?${fileQuery()}`);
+    if (gen !== viewGen) return;
+    files.entries = data.entries || data.results || [];
+    filesBusy = false;
+    noteFetch();
+    paintFiles(data);
+  } catch (error) {
+    if (gen === viewGen) {
+      filesBusy = false;
+      paintChip();
+      const box = $("files-list");
+      if (box && !isStale(error)) box.replaceChildren(el("li", { class: "empty", text: "Could not load these files." }));
+    }
+    throw error;
   }
-  const data = files.q ? await apiGet(`files/search?${fileQuery({ q: files.q })}`) : await apiGet(`files/list?${fileQuery()}`);
-  files.entries = data.entries || data.results || [];
-  noteFetch();
-  paintFiles(data);
 }
 
 function sortedEntries() {
@@ -1225,6 +1265,7 @@ function fileSheet(e, rel) {
     el("div", { class: "sheet-actions" },
       e.type === "dir" ? el("button", { class: "primary", type: "button", text: "Open", onclick: () => { closeSheet(); openDir(rel); } }) : el("button", { class: "primary", type: "button", text: "Download", onclick: () => { closeSheet(); download(rel, e.name); } }),
       e.type === "dir" ? null : el("button", { class: "ghost", type: "button", text: "Share", onclick: () => { closeSheet(); share(rel, e.name); } }),
+      el("button", { class: "ghost wide", type: "button", text: "Send to…", onclick: () => sendSheet(e, rel) }),
       el("button", { class: "ghost", type: "button", text: "Rename", onclick: () => promptSheet("Rename", e.name, "Rename", (name) => fileChange("rename", { root: files.root, path: rel, name }, "Renamed.")) }),
       el("button", { class: "danger", type: "button", text: "Delete", onclick: () => confirmSheet(`Move ${e.name} to hog's Trash?`, "Delete", () => fileChange("trash", { root: files.root, paths: [rel] }, "Moved to Trash. Restore it from hog's Files on the computer.")) }),
       el("button", { class: "ghost", type: "button", text: "Close", onclick: closeSheet })),
@@ -1238,6 +1279,115 @@ function download(rel, name) {
 function share(rel, name) {
   if (!native) return toast("Share opens Android's share sheet.");
   native.share(files.root, rel, name);
+}
+
+function sendTargets() {
+  const cfg = config();
+  return (cfg.hogs || []).filter((hog) => hog.id && hog.id !== cfg.id);
+}
+
+function sendSheet(entry, rel) {
+  const targets = sendTargets();
+  if (!targets.length) {
+    closeSheet();
+    toast("Pair another computer to send this there.", true);
+    return;
+  }
+  sheet(
+    el("p", { class: "sheet-title", text: "Send to another computer?" }),
+    el("p", { class: "sheet-sub", text: `${entry.name} will be copied into that computer's hog-shares.` }),
+    el("div", { class: "hog-list" }, targets.map((hog) => el("button", {
+      class: "hog-row",
+      type: "button",
+      onclick: () => { closeSheet(); startSend(hog, entry, rel); },
+    },
+      el("span", { class: "hog-name", text: hog.label || hog.host || hog.ip || "Hog" }),
+      el("span", { class: "hog-sub", text: hog.host || hog.ip || "" })))),
+    el("div", { class: "sheet-actions" },
+      el("button", { class: "ghost wide", type: "button", text: "Cancel", onclick: closeSheet })));
+}
+
+function startSend(hog, entry, rel) {
+  if (native) native.sendTo(hog.id, files.root, rel);
+  else demoSend(hog, entry, rel);
+}
+
+function onSend(ev) {
+  const box = $("files-send");
+  if (!box) return;
+  if (ev.error) {
+    box.hidden = true;
+    toast(ev.error, true);
+    return;
+  }
+  if (ev.phase === "done" || ev.done) {
+    box.hidden = true;
+    const notes = [];
+    if (ev.skipped) notes.push(`${ev.skipped} skipped`);
+    if (ev.cut) notes.push("the folder was too large to list in full");
+    const sizeNote = ev.bytesDone ? `, ${size(ev.bytesDone)}` : "";
+    const count = ev.filesDone || 0;
+    toast(`Sent ${count} file${count === 1 ? "" : "s"}${sizeNote} to ${ev.dest || "that computer"}.${notes.length ? ` ${notes.join(". ")}.` : ""}`);
+    return;
+  }
+  const view = sendProgressText(ev);
+  if (!view) {
+    box.hidden = true;
+    return;
+  }
+  box.hidden = false;
+  $("files-send-label").textContent = view.name;
+  $("files-send-detail").textContent = view.detail;
+  const fill = $("files-send-fill");
+  if (fill) fill.style.width = `${view.percent}%`;
+  const track = box.querySelector("[role=progressbar]");
+  if (track) {
+    track.setAttribute("aria-valuenow", String(view.percent));
+    track.setAttribute("aria-valuetext", `${view.name}. ${view.detail}`);
+  }
+}
+
+async function demoSend(hog, entry, rel) {
+  const gen = ++sendGen;
+  const items = demo.sharePlan(files.root, rel, entry);
+  const bytesTotal = items.reduce((sum, file) => sum + (file.size || 0), 0);
+  const dest = hog.label || hog.host || hog.ip || "that computer";
+  const wait = () => new Promise((resolve) => setTimeout(resolve, 40));
+  onSend({ phase: "count", current: entry.name, filesSeen: 0, dest });
+  let seen = 0;
+  for (const file of items) {
+    if (gen !== sendGen) return;
+    seen += 1;
+    onSend({ phase: "count", current: file.path, filesSeen: seen, dest });
+    await wait();
+  }
+  if (gen !== sendGen) return;
+  let filesDone = 0;
+  let finished = 0;
+  for (const file of items) {
+    const steps = 6;
+    const step = Math.max(1, Math.ceil((file.size || 1) / steps));
+    let sent = 0;
+    const total = file.size || 0;
+    do {
+      if (gen !== sendGen) return;
+      sent = total ? Math.min(total, sent + step) : 0;
+      onSend({
+        phase: "send",
+        current: file.path,
+        filesDone,
+        filesTotal: items.length,
+        bytesDone: finished + sent,
+        bytesTotal,
+        dest,
+      });
+      await wait();
+    } while (sent < total);
+    filesDone += 1;
+    finished += total;
+  }
+  if (gen !== sendGen) return;
+  onSend({ phase: "done", done: true, filesDone, bytesDone: finished, dest });
 }
 function openUrl(url) {
   if (native) native.openUrl(url);
@@ -1286,6 +1436,7 @@ function dropMachineData() {
   nodePendingUntil = 0;
   jellyUrl = "";
   files = blankFiles();
+  filesBusy = false;
   uploads.clear();
   closeViewer();
   const uploadsBox = $("files-uploads");
@@ -1403,12 +1554,14 @@ function hogSheet() {
     }
     if (hog.id === cfg.nodeId) sub = `mining node · ${sub}`;
     const where = hog.host || hog.ip || "";
+    const phase = here ? ((machineLoading || filesBusy) ? "loading" : lastFetch ? "ready" : "loading") : "";
     return el("button", {
       class: `hog-row machine${here ? " is-on" : ""}`,
       type: "button",
       onclick: () => switchHog(hog.id),
     },
       el("span", { class: "hog-name", text: name }),
+      here ? el("span", { class: "hog-load", "data-load": phase, "aria-hidden": "true", title: phase === "ready" ? "Loaded" : "Loading" }) : null,
       here ? el("span", { class: "badge running", text: "Showing" }) : null,
       el("span", { class: "hog-sub", text: where ? `${where} · ${sub}` : sub }));
   });
@@ -1480,6 +1633,16 @@ function paintChip() {
   nameEl.textContent = name;
   const rate = lastMining ? formatHashrate(lastMining.hashrate) : "—";
   metaEl.textContent = !cfg.paired ? "Tap to pair a computer" : machineLoading ? "Loading this computer." : `${rigText} · ${rate} · ${age}`;
+  const load = $("hog-load");
+  if (load) {
+    if (!cfg.paired) load.hidden = true;
+    else {
+      const phase = (machineLoading || filesBusy) ? "loading" : lastFetch ? "ready" : "loading";
+      load.hidden = false;
+      load.dataset.load = phase;
+      load.title = phase === "ready" ? "Loaded" : "Loading";
+    }
+  }
   chip.setAttribute("aria-label", count > 1
     ? `${name}. Switch machine. ${count} computers. ${rigText}. Hashrate ${rate}. ${age}.`
     : `${name}. Machines. ${rigText}. Hashrate ${rate}. ${age}.`);
@@ -1605,6 +1768,10 @@ const demo = (() => {
             { name: "dawn.jpg", type: "file", kind: "image", size: 1_200_000, mtime: now - 36e5 },
             { name: "night.jpg", type: "file", kind: "image", size: 980_000, mtime: now - 72e5 },
           ],
+          Movies: [
+            { name: "clip.mp4", type: "file", kind: "video", size: 80 * 1024 * 1024, mtime: now - 864e5 },
+            { name: "notes.txt", type: "file", kind: "text", size: 1200, mtime: now - 36e5 },
+          ],
         },
         a1b2c3d4: {
           "": [{ name: "Concerts", type: "dir", mtime: now - 864e5 }],
@@ -1686,6 +1853,21 @@ const demo = (() => {
       return { ok: true, status: 200, body: { ok: true } };
     },
     raw: () => "hog-logo.svg",
+    sharePlan(root, path, entry) {
+      const tree = (libraries[currentId] || libraries.a).trees[root] || {};
+      if (entry.type !== "dir") return [{ path: entry.name, size: entry.size || 0 }];
+      const found = [];
+      const walk = (dirPath, display) => {
+        for (const row of tree[dirPath] || []) {
+          const child = dirPath ? `${dirPath}/${row.name}` : row.name;
+          const shown = display ? `${display}/${row.name}` : row.name;
+          if (row.type === "dir") walk(child, shown);
+          else if (row.type === "file") found.push({ path: shown, size: row.size || 0 });
+        }
+      };
+      walk(path, entry.name);
+      return found;
+    },
     async get(route) {
       await new Promise((r) => setTimeout(r, slow));
       setConn(true);

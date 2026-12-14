@@ -40,7 +40,7 @@ const RECONCILE_MS = 30_000;
 // Files routes the phone may use. Adding/removing folders, move/copy,
 // restore and purge stay on the desktop.
 const FILE_GET = new Set(["roots", "list", "search", "info", "raw", "upload"]);
-const FILE_POST = new Set(["mkdir", "rename", "trash", "upload/cancel"]);
+const FILE_POST = new Set(["mkdir", "rename", "trash", "restore", "move", "copy", "upload/cancel"]);
 const CONTAINER_ACTIONS = new Set(["start", "stop", "restart"]);
 
 export function mobilePort(env = process.env) {
